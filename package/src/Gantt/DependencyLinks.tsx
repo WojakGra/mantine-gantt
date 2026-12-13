@@ -18,6 +18,8 @@ const ELBOW_RADIUS = 6;
 interface DependencyLinksProps {
   /** Visible rows in render order - hidden tasks get no arrows. */
   rows: GanttTreeRow[];
+  highlightedId?: string | null;
+  canDeleteLink?: (from: GanttTask, to: GanttTask, type: GanttDependencyType) => boolean;
   startDate: Dayjs;
   columnWidth: number;
   rowHeight: number;
@@ -36,7 +38,12 @@ interface DependencyLinksProps {
   labels: GanttLabels;
   /** Called with (fromTaskId, toTaskId, type) when a rendered dependency line is activated;
    *  omitted = links can't be deleted and get no hit area. */
-  onLinkClick?: (fromTaskId: string, toTaskId: string, type: GanttDependencyType) => void;
+  onLinkClick?: (
+    fromTaskId: string,
+    toTaskId: string,
+    type: GanttDependencyType,
+    source: 'pointer' | 'keyboard'
+  ) => void;
 }
 
 function DependencyLinksComponent({
@@ -54,6 +61,8 @@ function DependencyLinksComponent({
   lastRow = Infinity,
   labels,
   onLinkClick,
+  highlightedId,
+  canDeleteLink,
 }: DependencyLinksProps) {
   // Marker id must be unique per instance: two charts on one page would otherwise share
   // `url(#...)` references and resolve them to the first SVG in the document.
@@ -194,6 +203,15 @@ function DependencyLinksComponent({
 
       {links.map((link) => {
         const { fromId, toId, type } = link;
+        const highlighted = highlightedId === fromId || highlightedId === toId;
+        const deletable =
+          onLinkClick &&
+          (!canDeleteLink ||
+            canDeleteLink(
+              rows[taskMap.get(fromId)!.index].task,
+              rows[taskMap.get(toId)!.index].task,
+              type
+            ));
         return (
           <g key={link.key}>
             {/* Invisible fat stroke: the visible line is 1.5–2.5px, far too thin to click
@@ -201,7 +219,7 @@ function DependencyLinksComponent({
                 pointerdown must not reach .timelineBody: a pan started there can capture the
                 pointer, which would retarget the trailing click to the body and the
                 link deletion would never fire. */}
-            {onLinkClick && (
+            {deletable && (
               <path
                 {...getStyles('dependencyLine')}
                 data-hit
@@ -210,17 +228,19 @@ function DependencyLinksComponent({
                 tabIndex={0}
                 aria-label={link.label}
                 onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => onLinkClick(fromId, toId, type)}
+                onClick={() => onLinkClick(fromId, toId, type, 'pointer')}
                 onKeyDown={(e) => {
                   if (['Delete', 'Backspace', 'Enter', ' '].includes(e.key)) {
                     e.preventDefault();
-                    onLinkClick(fromId, toId, type);
+                    onLinkClick(fromId, toId, type, 'keyboard');
                   }
                 }}
               />
             )}
             <path
               {...getStyles('dependencyLine')}
+              data-highlighted={highlighted || undefined}
+              data-dimmed={(highlightedId != null && !highlighted) || undefined}
               data-critical={link.critical || undefined}
               d={link.points}
               markerEnd={`url(#${arrowMarkerId})`}

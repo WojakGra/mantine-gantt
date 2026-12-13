@@ -4,6 +4,11 @@ import type { StylesApiData } from '../components/styles-api.types';
 export const GanttStylesApi: StylesApiData<GanttFactory> = {
   selectors: {
     root: 'Root element',
+    panes: 'Task list and timeline container',
+    toolbar: 'Built-in toolbar',
+    panelHandle: 'Task list width separator',
+    columnHandle: 'Column width separator',
+    progressHandle: 'Progress slider',
     taskList: 'Task list wrapper',
     taskListHeader: 'Task list header',
     taskListBody: 'Task list body',

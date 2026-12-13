@@ -1,6 +1,7 @@
 import dayjs from 'dayjs';
 import React from 'react';
 import type { GetStylesApi } from '@mantine/core';
+import { DragControl } from './DragControl';
 import { defaultLabels } from './labels';
 import type { GanttColumn, GanttFactory, GanttLabels, GanttTreeRow } from './types';
 import { formatTaskDate, getEffectiveTask } from './utils';
@@ -24,6 +25,11 @@ export const defaultColumns = getDefaultColumns(defaultLabels);
 interface TaskListProps {
   /** Only the rows in the visible range - see `offsetTop` / `contentHeight`. */
   rows: GanttTreeRow[];
+  hoveredId: string | null;
+  onHover?: (id: string | null) => void;
+  resizableColumns?: boolean;
+  listWidth: number;
+  onColumnResize?: (index: number, width: number) => void;
   columns?: GanttColumn[];
   getStyles: GetStylesApi<GanttFactory>;
   bodyRef: React.RefObject<HTMLDivElement | null>;
@@ -43,6 +49,11 @@ interface TaskListProps {
 
 function TaskListComponent({
   locale,
+  hoveredId,
+  onHover,
+  listWidth,
+  resizableColumns,
+  onColumnResize,
   labels,
   rows,
   columns = getDefaultColumns(labels),
@@ -57,17 +68,55 @@ function TaskListComponent({
   collapsed,
   onToggleCollapsed,
 }: TaskListProps) {
-  // Flex the first flexible column, fix the rest to their width. Set inline because the
-  // column set is runtime data - same pattern as the timeline's inline geometry.
-  const gridTemplateColumns = columns.map((c) => (c.width ? `${c.width}px` : '1fr')).join(' ');
+  // Freeze sibling tracks while resizing so a flexible column to the left
+  // cannot absorb the delta and keep the dragged boundary stationary.
+  const [sizes, setSizes] = React.useState<number[]>();
+  const [preview, setPreview] = React.useState<number[]>();
+  const fixed = columns.reduce((total, col) => total + (col.width ?? 0), 0);
+  const flexCount = columns.filter((col) => col.width === undefined).length;
+  const flexWidth = Math.max(100, Math.floor((listWidth - fixed) / Math.max(1, flexCount)));
+  const manual =
+    resizableColumns && (preview ?? sizes)?.length === columns.length
+      ? (preview ?? sizes)
+      : undefined;
+  const widths = manual ?? columns.map((col) => col.width ?? flexWidth);
+  const resize = (index: number, width: number) => widths.map((w, i) => (i === index ? width : w));
+  const gridTemplateColumns = columns
+    .map((col, i) => (manual || col.width !== undefined ? `${widths[i]}px` : '1fr'))
+    .join(' ');
+  const minWidth = Math.max(
+    listWidth,
+    widths.reduce((sum, w) => sum + w, 0)
+  );
 
   return (
     <div {...getStyles('taskList')} data-collapsed={collapsed || undefined}>
       {/* Header */}
-      <div {...getStyles('taskListHeader', { style: { gridTemplateColumns } })}>
+      <div
+        {...getStyles('taskListHeader', {
+          style: { gridTemplateColumns, minWidth: collapsed ? undefined : minWidth },
+        })}
+      >
         {columns.map((col, i) => (
           <div key={i} {...getStyles('taskListCell')}>
             {col.header}
+            {resizableColumns && !collapsed && (
+              <DragControl
+                {...getStyles('columnHandle')}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={labels.resizeColumn?.(i)}
+                value={widths[i]}
+                min={i === 0 ? 64 : 48}
+                max={2000}
+                step={8}
+                onPreview={(width) => setPreview(width === null ? undefined : resize(i, width))}
+                onChange={(width) => {
+                  setSizes(resize(i, width));
+                  onColumnResize?.(i, width);
+                }}
+              />
+            )}
           </div>
         ))}
         <button
@@ -89,7 +138,11 @@ function TaskListComponent({
       </div>
 
       {/* Body */}
-      <div {...getStyles('taskListBody')} ref={bodyRef} onScroll={onScroll}>
+      <div
+        {...getStyles('taskListBody', { style: { minWidth: collapsed ? undefined : minWidth } })}
+        ref={bodyRef}
+        onScroll={onScroll}
+      >
         <div
           {...getStyles('taskListContent', {
             style: { height: contentHeight, paddingTop: offsetTop },
@@ -102,6 +155,9 @@ function TaskListComponent({
               <div
                 key={row.task.id}
                 {...getStyles('taskListRow', { style: { gridTemplateColumns } })}
+                data-hovered={hoveredId === task.id || undefined}
+                onMouseEnter={() => onHover?.(task.id)}
+                onMouseLeave={() => onHover?.(null)}
                 data-selected={row.task.id === selectedTaskId || undefined}
               >
                 {columns.map((col, i) => {

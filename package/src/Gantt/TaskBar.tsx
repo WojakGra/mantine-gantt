@@ -1,7 +1,8 @@
 import type { Dayjs } from 'dayjs';
 import React from 'react';
 import { getThemeColor, Tooltip, useMantineTheme, type GetStylesApi } from '@mantine/core';
-import type { GanttDragType, GanttFactory, GanttLabels, GanttTask } from './types';
+import { DragControl } from './DragControl';
+import type { GanttProps, GanttDragType, GanttFactory, GanttLabels, GanttTask } from './types';
 import {
   dateToPixel,
   dragEdges,
@@ -13,8 +14,13 @@ import {
   type IsNonWorkingDay,
 } from './utils';
 
-interface TaskBarProps {
+interface TaskBarProps extends Pick<GanttProps, 'renderTaskBar' | 'renderTaskTooltip'> {
   task: GanttTask;
+  movable: boolean;
+  resizable: boolean;
+  linkable: boolean;
+  progressStep: number;
+  changeProgress?: (id: string, value: number, source: 'pointer' | 'keyboard') => void;
   startDate: Dayjs;
   columnWidth: number;
   getStyles: GetStylesApi<GanttFactory>;
@@ -52,6 +58,11 @@ interface TaskBarProps {
 
 function TaskBarComponent({
   task,
+  movable,
+  resizable,
+  linkable,
+  progressStep,
+  changeProgress,
   startDate,
   columnWidth,
   getStyles,
@@ -74,13 +85,16 @@ function TaskBarComponent({
   locale,
   labels,
   ariaLabel,
+  renderTaskBar,
+  renderTaskTooltip,
 }: TaskBarProps) {
   const theme = useMantineTheme();
   const formatTaskDate = (date: string | Dayjs) => formatDate(date, locale);
 
   const isMilestone = task.type === 'milestone';
   // Summary and locked bars take no edits: no drag, handles, connector or keyboard nudge.
-  const inert = isSummary || isLocked;
+  const [preview, setPreview] = React.useState<number | null>(null);
+  const progress = preview ?? task.progress;
   // Milestones are zero-length markers rendered as a fixed-size diamond.
   const baseLeft = dateToPixel(task.startDate, startDate, columnWidth);
   const baseWidth = isMilestone ? columnWidth : durationToPixels(span, columnWidth);
@@ -117,11 +131,22 @@ function TaskBarComponent({
     }
   }
 
-  const tooltipLabel = isMilestone
-    ? `${task.label} - ${formatTaskDate(task.startDate)}`
-    : `${task.label} - ${formatTaskDate(task.startDate)} → ${formatTaskDate(
-        getTaskEndDate(task.startDate, task.duration, isNonWorkingDay)
-      )}${task.progress > 0 ? ` (${task.progress}%)` : ''}`;
+  const context = {
+    task: preview === null ? task : { ...task, progress },
+    span,
+    isMilestone,
+    isSummary: !!isSummary,
+    isCritical: !!isCritical,
+    isSelected: !!isSelected,
+    isDragging: !!isDragging,
+  };
+  const tooltipLabel = renderTaskTooltip
+    ? renderTaskTooltip(context)
+    : isMilestone
+      ? `${task.label} - ${formatTaskDate(task.startDate)}`
+      : `${task.label} - ${formatTaskDate(task.startDate)} → ${formatTaskDate(
+          getTaskEndDate(task.startDate, task.duration, isNonWorkingDay)
+        )}${task.progress > 0 ? ` (${task.progress}%)` : ''}`;
 
   const bar = (
     <div
@@ -139,7 +164,8 @@ function TaskBarComponent({
       data-milestone={isMilestone || undefined}
       data-selected={isSelected || undefined}
       aria-label={ariaLabel}
-      onPointerDown={inert ? undefined : (e) => startDrag('move', task.id, e)}
+      data-movable={movable || undefined}
+      onPointerDown={!movable ? undefined : (e) => startDrag('move', task.id, e)}
       onClick={() => {
         if (didDrag()) {
           return;
@@ -150,12 +176,13 @@ function TaskBarComponent({
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onTaskClick?.(task);
-        } else if (e.key === 'ArrowLeft' && !inert) {
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          const resize = e.shiftKey && !isMilestone;
+          if (resize ? !resizable : !movable) {
+            return;
+          }
           e.preventDefault();
-          nudge(task.id, e.shiftKey && !isMilestone ? 'resize' : 'move', -1);
-        } else if (e.key === 'ArrowRight' && !inert) {
-          e.preventDefault();
-          nudge(task.id, e.shiftKey && !isMilestone ? 'resize' : 'move', 1);
+          nudge(task.id, resize ? 'resize' : 'move', e.key === 'ArrowLeft' ? -1 : 1);
         }
       }}
     >
@@ -171,7 +198,7 @@ function TaskBarComponent({
       {isMilestone && <div {...getStyles('milestone')} aria-hidden="true" />}
 
       {/* Left resize handle */}
-      {!inert && !isMilestone && (
+      {resizable && (
         <div
           {...getStyles('resizeHandleLeft')}
           aria-hidden="true"
@@ -181,14 +208,19 @@ function TaskBarComponent({
 
       {/* Progress indicator */}
       {!isMilestone && (
-        <div {...getStyles('taskBarProgress', { style: { width: `${task.progress}%` } })} />
+        <div {...getStyles('taskBarProgress', { style: { width: `${progress}%` } })} />
       )}
 
       {/* Label */}
-      {!isMilestone && <span {...getStyles('taskBarLabel')}>{task.label}</span>}
+      {!isMilestone &&
+        (renderTaskBar && !isSummary ? (
+          <div {...getStyles('taskBarLabel')}>{renderTaskBar(context)}</div>
+        ) : (
+          <span {...getStyles('taskBarLabel')}>{task.label}</span>
+        ))}
 
       {/* Right resize handle */}
-      {!inert && !isMilestone && (
+      {resizable && (
         <div
           {...getStyles('resizeHandle')}
           aria-hidden="true"
@@ -203,7 +235,7 @@ function TaskBarComponent({
       )}
 
       {/* Link connector (right side) */}
-      {!inert && (
+      {linkable && (
         <div
           {...getStyles('linkConnector')}
           aria-hidden="true"
@@ -213,14 +245,37 @@ function TaskBarComponent({
     </div>
   );
 
-  if (!showTooltip || isSummary) {
-    return bar;
-  }
-
+  const tooltip =
+    (!renderTaskTooltip && (!showTooltip || isSummary)) || tooltipLabel == null ? (
+      bar
+    ) : (
+      <Tooltip label={tooltipLabel} withinPortal disabled={isDragging || preview !== null}>
+        {bar}
+      </Tooltip>
+    );
   return (
-    <Tooltip label={tooltipLabel} withinPortal disabled={isDragging}>
-      {bar}
-    </Tooltip>
+    <>
+      {tooltip}
+      {changeProgress && (
+        <DragControl
+          {...getStyles('progressHandle', {
+            style: { left: visualLeft + (visualWidth * progress) / 100 },
+          })}
+          role="slider"
+          aria-label={labels.progressSlider?.(task.label)}
+          aria-valuetext={`${progress}%`}
+          min={0}
+          max={100}
+          value={progress}
+          step={progressStep}
+          pixelsPerUnit={Math.max(1, visualWidth) / 100}
+          onPreview={setPreview}
+          onChange={(value, source) => changeProgress(task.id, value, source)}
+        >
+          {preview !== null && <span {...getStyles('dragLabel')}>{preview}%</span>}
+        </DragControl>
+      )}
+    </>
   );
 }
 
@@ -230,6 +285,15 @@ function TaskBarComponent({
 // `getStyles` only changes with the Styles API props (see Gantt.tsx).
 function arePropsEqual(prevProps: TaskBarProps, nextProps: TaskBarProps): boolean {
   return (
+    prevProps.movable === nextProps.movable &&
+    prevProps.resizable === nextProps.resizable &&
+    prevProps.linkable === nextProps.linkable &&
+    prevProps.changeProgress === nextProps.changeProgress &&
+    prevProps.progressStep === nextProps.progressStep &&
+    prevProps.renderTaskBar === nextProps.renderTaskBar &&
+    prevProps.renderTaskTooltip === nextProps.renderTaskTooltip &&
+    (!(nextProps.renderTaskBar || nextProps.renderTaskTooltip) ||
+      prevProps.task === nextProps.task) &&
     prevProps.task.id === nextProps.task.id &&
     prevProps.task.startDate === nextProps.task.startDate &&
     prevProps.task.duration === nextProps.task.duration &&

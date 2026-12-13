@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { GanttDragType, GanttLabels, GanttTask } from './types';
+import type { GanttChange, GanttProps, GanttDragType, GanttLabels, GanttTask } from './types';
 import {
   applyAutoSchedule,
   normalizeDependency,
@@ -39,8 +39,9 @@ export interface GanttDragState {
 
 export interface UseGanttDragOptions {
   tasks: GanttTask[];
+  canLink: (from: GanttTask, to: GanttTask) => boolean;
   /** Commit a fully computed task list. The hook never assumes the state is local. */
-  commitTasks: (next: GanttTask[]) => void;
+  commitTasks: (next: GanttTask[], operation: Omit<GanttChange, 'updated' | 'previous'>) => boolean;
   /** Effective column width in px (already adjusted for viewMode). */
   columnWidth: number;
   /** Scroll container - drives scroll-adjusted delta and auto-scroll. */
@@ -50,7 +51,7 @@ export interface UseGanttDragOptions {
   onTaskUpdate?: (task: GanttTask) => void;
   onLinkCreate?: (fromTaskId: string, toTaskId: string) => void;
   /** Cascade successors after a move/resize commit. */
-  autoSchedule?: boolean;
+  autoSchedule?: GanttProps['autoSchedule'];
   /** Working-day calendar; set only when the chart counts durations in working days. */
   isNonWorkingDay?: IsNonWorkingDay;
   /** Push a message to the aria-live region (drag/keyboard commits). */
@@ -271,12 +272,19 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       if (!target || deps.some((dep) => normalizeDependency(dep).taskId === drag.taskId)) {
         return;
       }
-      commitTasks(
+      const from = tasks.find((t) => t.id === drag.taskId);
+      if (!from || !optsRef.current.canLink(from, target)) {
+        return;
+      }
+      const accepted = commitTasks(
         tasks.map((task) =>
           task === target ? { ...task, dependencies: [...deps, drag.taskId] } : task
-        )
+        ),
+        { type: 'link-create', source: 'pointer', taskId: toTaskId }
       );
-      onLinkCreate?.(drag.taskId, toTaskId);
+      if (accepted) {
+        onLinkCreate?.(drag.taskId, toTaskId);
+      }
       return;
     }
 
@@ -304,13 +312,22 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
 
     // Cascade successors so their dependencies still hold.
     if (autoSchedule) {
-      next = applyAutoSchedule(next, drag.taskId, isNonWorkingDay);
+      next = applyAutoSchedule(
+        next,
+        drag.taskId,
+        isNonWorkingDay,
+        autoSchedule === true ? 'all' : autoSchedule
+      );
     }
 
-    commitTasks(next);
+    const changed = commitTasks(next, {
+      type: dragType === 'move' ? 'move' : 'resize',
+      source: 'pointer',
+      taskId: drag.taskId,
+    });
 
     const updated = next.find((t) => t.id === drag.taskId);
-    if (updated) {
+    if (changed && updated) {
       onTaskUpdate?.(updated);
       announce?.(labels.taskUpdated(updated));
     }
@@ -477,12 +494,17 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     }
     let next = tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task));
     if (autoSchedule) {
-      next = applyAutoSchedule(next, taskId, isNonWorkingDay);
+      next = applyAutoSchedule(
+        next,
+        taskId,
+        isNonWorkingDay,
+        autoSchedule === true ? 'all' : autoSchedule
+      );
     }
-    commitTasks(next);
+    const changed = commitTasks(next, { type: action, source: 'keyboard', taskId });
 
     const updated = next.find((t) => t.id === taskId);
-    if (updated) {
+    if (changed && updated) {
       onTaskUpdate?.(updated);
       announce?.(labels.taskUpdated(updated));
     }

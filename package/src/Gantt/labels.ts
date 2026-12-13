@@ -8,6 +8,10 @@ const dependencyNames: Record<GanttDependencyType, string> = {
 };
 
 export const defaultLabels: GanttLabels = {
+  fullscreenUnavailable: 'Fullscreen unavailable',
+  resizePanel: 'Resize task list',
+  resizeColumn: (index) => `Resize column ${index + 1}`,
+  progressSlider: (label) => `${label} progress`,
   taskName: 'Task Name',
   start: 'Start',
   end: 'End',
@@ -18,16 +22,21 @@ export const defaultLabels: GanttLabels = {
   collapseTaskList: 'Collapse task list',
   expandTask: (label) => `Expand ${label}`,
   collapseTask: (label) => `Collapse ${label}`,
-  taskBar: (task, kind, editable) => {
+  taskBar: (task, kind, editable, permissions) => {
     if (kind === 'summary') {
       return `${task.label}, summary, starts ${task.startDate}, ${task.duration} day duration.`;
     }
     if (kind === 'milestone') {
       return `${task.label}, milestone, ${task.startDate}.${editable ? ' Arrow keys move.' : ''}`;
     }
-    return `${task.label}, starts ${task.startDate}, ${task.duration} day duration.${
-      editable ? ' Arrow keys move, Shift+Arrow resize.' : ''
-    }`;
+    const hints = [];
+    if (permissions?.movable ?? editable) {
+      hints.push('Arrow keys move');
+    }
+    if (permissions?.resizable ?? editable) {
+      hints.push('Shift+Arrow resize');
+    }
+    return `${task.label}, starts ${task.startDate}, ${task.duration} day duration.${hints.length ? ` ${hints.join(', ')}.` : ''}`;
   },
   taskUpdated: (task) => `${task.label} ${task.startDate}, ${task.duration} day duration`,
   linkCycle: 'Link not created: it would create a circular dependency',

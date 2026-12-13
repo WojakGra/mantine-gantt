@@ -1,15 +1,15 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import type { BoxProps, ElementProps, Factory, MantineColor, StylesApiProps } from '@mantine/core';
 
 /** A column in the left-hand task list */
-export interface GanttColumn {
+export interface GanttColumn<T extends GanttTask = GanttTask> {
   /** Header label */
   header: ReactNode;
   /**
    * Cell content for a given task; `locale` is the chart's `locale` prop, `row` carries the
    * computed schedule (e.g. `row.span`, the calendar days the bar covers)
    */
-  render: (task: GanttTask, locale: string, row: GanttTreeRow) => ReactNode;
+  render: (task: T, locale: string, row: GanttTreeRow<T>) => ReactNode;
   /** Fixed column width in px; omit to flex (1fr, 200px when the panel width is auto-sized) */
   width?: number;
 }
@@ -85,7 +85,11 @@ export interface GanttTask {
 }
 
 /** Every text the chart renders or announces; override any of them through `labels` */
-export interface GanttLabels {
+export interface GanttLabels<T extends GanttTask = GanttTask> {
+  fullscreenUnavailable?: string;
+  resizePanel?: string;
+  resizeColumn?: (index: number) => string;
+  progressSlider?: (label: string) => string;
   /** Default column headers */
   taskName: string;
   start: string;
@@ -102,9 +106,14 @@ export interface GanttLabels {
   expandTask: (label: string) => string;
   collapseTask: (label: string) => string;
   /** `aria-label` of a bar; `editable` is false for summary, locked and read-only bars */
-  taskBar: (task: GanttTask, kind: 'task' | 'milestone' | 'summary', editable: boolean) => string;
+  taskBar: (
+    task: T,
+    kind: 'task' | 'milestone' | 'summary',
+    editable: boolean,
+    permissions?: { movable: boolean; resizable: boolean }
+  ) => string;
   /** Screen-reader announcement after a move or resize */
-  taskUpdated: (task: GanttTask) => string;
+  taskUpdated: (task: T) => string;
   /** Screen-reader announcement when a link is refused because it would close a cycle */
   linkCycle: string;
   /**
@@ -115,8 +124,8 @@ export interface GanttLabels {
 }
 
 /** A visible row produced by buildTaskTree: the original task plus its effective schedule */
-export interface GanttTreeRow {
-  task: GanttTask;
+export interface GanttTreeRow<T extends GanttTask = GanttTask> {
+  task: T;
   /** Nesting level, 0 for roots */
   depth: number;
   hasChildren: boolean;
@@ -132,6 +141,11 @@ export interface GanttTreeRow {
 
 export type GanttStylesNames =
   | 'root'
+  | 'panes'
+  | 'toolbar'
+  | 'panelHandle'
+  | 'columnHandle'
+  | 'progressHandle'
   | 'taskList'
   | 'taskListHeader'
   | 'taskListBody'
@@ -180,28 +194,113 @@ export type GanttCssVariables = {
     | '--gantt-critical-color';
 };
 
-export interface GanttBaseProps {
+export interface GanttTaskRenderContext<T extends GanttTask = GanttTask> {
+  /** Effective schedule for summaries, original task for leaves. */
+  task: T;
+  span: number;
+  isSelected: boolean;
+  isCritical: boolean;
+  isDragging: boolean;
+  isSummary: boolean;
+  isMilestone: boolean;
+}
+
+export interface GanttChange<T extends GanttTask = GanttTask> {
+  type: 'move' | 'resize' | 'progress' | 'link-create' | 'link-delete';
+  source: 'pointer' | 'keyboard';
+  /** Directly edited task (the target for a link). */
+  taskId: string;
+  /** Changed tasks in input order, including automatic changes. */
+  updated: T[];
+  /** Corresponding tasks before the operation. */
+  previous: T[];
+}
+
+export interface GanttBaseProps<T extends GanttTask = GanttTask> {
+  /** Show the built-in navigation and search toolbar. */
+  withToolbar?: boolean;
+  /** Translations for toolbar buttons and search. */
+  toolbarLabels?: Partial<import('./GanttToolbar').GanttToolbarLabels>;
+  /** Called when the toolbar changes the controlled view mode. */
+  onViewModeChange?: (mode: 'day' | 'week' | 'month') => void;
+  /** Allow resizing the left panel. */
+  resizableTaskList?: boolean;
+  /** Allow dragging column boundaries in the list header. */
+  resizableColumns?: boolean;
+  /** Report the panel width in pixels. */
+  onTaskListWidthChange?: (width: number) => void;
+  /** Report the resized column index and width in pixels. */
+  onColumnResize?: (index: number, width: number) => void;
+  /** Highlight the matching list and timeline rows on hover. Default true. */
+  highlightHoveredRow?: boolean;
+  /** Emphasize direct predecessors, successors and their links on hover. */
+  highlightDependencies?: boolean;
+  /** Allow moving bars with pointer or keyboard. Default true. */
+  withTaskDrag?: boolean;
+  /** Allow resizing bars with pointer or keyboard. Default true. */
+  withTaskResize?: boolean;
+  /** Enable the progress slider on regular tasks. */
+  withProgressDrag?: boolean;
+  /** Progress step in percentage points. Default 1. */
+  progressStep?: number;
+  /** Allow creating dependency links. Default true. */
+  withLinkCreate?: boolean;
+  /** Enable zoom and fit controls. Default true. */
+  withZoom?: boolean;
+  /** Enable mouse drag and middle-button panning. Default true. */
+  withPan?: boolean;
+  /** Permission for direct moves. */
+  canMoveTask?: (task: T) => boolean;
+  /** Permission for direct duration edits. */
+  canResizeTask?: (task: T) => boolean;
+  /** Permission for progress edits. */
+  canChangeProgress?: (task: T) => boolean;
+  /** Check a link before creation. */
+  canCreateLink?: (from: T, to: T) => boolean;
+  /** Check a link before deletion. */
+  canDeleteLink?: (from: T, to: T, type: GanttDependencyType) => boolean;
+  /** Return false for any affected task to reject the whole operation synchronously. */
+  onBeforeTaskChange?: (context: {
+    task: T;
+    nextTask: T;
+    change: GanttChange<T>;
+  }) => boolean | void;
+  /** Called after an accepted progress edit. */
+  onProgressChange?: (task: T, progress: number) => void;
+
+  /** Connect a controller returned by useGantt. */
+  controller?: import('./use-gantt').GanttController;
+
+  /** Custom content inside regular task bars. */
+  renderTaskBar?: (context: GanttTaskRenderContext<T>) => ReactNode;
+
+  /** Custom tooltip for any bar. Enables tooltips even without showTitle. */
+  renderTaskTooltip?: (context: GanttTaskRenderContext<T>) => ReactNode;
+
+  /** Called when the controller selects a task or clears selection. */
+  onSelectedTaskIdChange?: (id: string | null) => void;
+
   /**
    * Tasks to display - controlled mode. The component keeps no copy of its own: every
    * drag/resize/link/keyboard change is reported through `onTasksChange` and the bars only
    * move once this prop comes back updated.
    */
-  tasks?: GanttTask[];
+  tasks?: T[];
 
   /** Initial tasks - uncontrolled mode. The component owns the task list from then on. */
-  defaultTasks?: GanttTask[];
+  defaultTasks?: T[];
 
   /** Called with the full new task list after any change (drag, resize, link, keyboard) */
-  onTasksChange?: (tasks: GanttTask[]) => void;
+  onTasksChange?: (tasks: T[], change: GanttChange<T>) => void;
 
   /** Columns shown in the left task list. Defaults to Name / Start / End / Duration. */
-  columns?: GanttColumn[];
+  columns?: GanttColumn<T>[];
 
-  /** Callback when a task is updated (moved or resized) */
-  onTaskUpdate?: (task: GanttTask) => void;
+  /** Callback after a direct move, resize or progress edit */
+  onTaskUpdate?: (task: T) => void;
 
   /** Callback when a task is clicked */
-  onTaskClick?: (task: GanttTask) => void;
+  onTaskClick?: (task: T) => void;
 
   /** Callback when a dependency link is created (fromTaskId, toTaskId) */
   onLinkCreate?: (fromTaskId: string, toTaskId: string) => void;
@@ -221,9 +320,11 @@ export interface GanttBaseProps {
    * dependencies (any type, with lag) hold again. Tasks are never pulled earlier. Only leaf
    * tasks move: a dependency on a parent uses the span of its children, while a parent's own
    * dependencies (and a child's dependency on its own parent) are ignored.
+   * `true` or `'all'` checks the entire schedule. `'successors'` checks the edited task
+   * and its downstream dependencies, including those through a summary.
    * <br>Default: `false`.
    */
-  autoSchedule?: boolean;
+  autoSchedule?: boolean | 'successors' | 'all';
 
   /**
    * Width of each day column in pixels
@@ -298,7 +399,7 @@ export interface GanttBaseProps {
    * `aria-label`s and screen-reader announcements. Merged over the English defaults. Keep
    * the object stable (module constant or `useMemo`) - a new one re-renders every bar.
    */
-  labels?: Partial<GanttLabels>;
+  labels?: Partial<GanttLabels<T>>;
 
   /**
    * Whether to show task titles on hover
@@ -377,21 +478,27 @@ export interface GanttBaseProps {
   selectedTaskId?: string | null;
 
   /**
-   * Called with the new day column width after a Ctrl+wheel zoom over the timeline
-   * (clamped to 8-200px). Zoom works uncontrolled too; the callback just reports it.
+   * Reports the base column width after wheel or controller zoom, including fitToView.
    */
   onColumnWidthChange?: (columnWidth: number) => void;
 }
 
 export type GanttFactory = Factory<{
+  signature: <T extends GanttTask = GanttTask>(
+    props: GanttProps<T> & { ref?: Ref<HTMLDivElement> }
+  ) => ReactNode;
   props: GanttProps;
   ref: HTMLDivElement;
   stylesNames: GanttStylesNames;
   vars: GanttCssVariables;
 }>;
 
-export interface GanttProps
-  extends BoxProps, StylesApiProps<GanttFactory>, ElementProps<'div', 'onChange'>, GanttBaseProps {}
+export interface GanttProps<T extends GanttTask = GanttTask>
+  extends
+    BoxProps,
+    StylesApiProps<GanttFactory>,
+    ElementProps<'div', 'onChange'>,
+    GanttBaseProps<T> {}
 
 /** Kind of drag interaction driven by useGanttDrag */
 export type GanttDragType = 'move' | 'resize-end' | 'resize-start' | 'link';

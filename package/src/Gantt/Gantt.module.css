@@ -1,6 +1,7 @@
 /* Root container - split pane layout */
 .root {
   display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 400px;
   border-radius: var(--mantine-radius-md);
@@ -78,10 +79,6 @@
   height: var(--gantt-row-height, 44px);
   border-bottom: 1px solid var(--mantine-color-default-border);
   transition: background-color 150ms ease;
-}
-
-.taskListRow:hover {
-  background-color: light-dark(var(--mantine-color-gray-0), var(--mantine-color-dark-6));
 }
 
 .taskListRow[data-selected] {
@@ -773,4 +770,105 @@ g:hover .dependencyLine:not([data-hit]) {
      the referencing element). Fallback for older browsers is a neutral gray. */
   fill: light-dark(var(--mantine-color-gray-5), var(--mantine-color-dark-3));
   fill: context-stroke;
+}
+
+.panes {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.toolbar {
+  padding: var(--mantine-spacing-xs);
+  border-bottom: 1px solid var(--mantine-color-default-border);
+}
+
+.taskListHeader .taskListCell {
+  position: relative;
+}
+
+.panelHandle,
+.columnHandle,
+.progressHandle {
+  touch-action: none;
+  user-select: none;
+  cursor: ew-resize;
+  z-index: 20;
+}
+
+.panelHandle {
+  position: relative;
+  flex: 0 0 8px;
+  margin-inline: -4px;
+}
+
+.columnHandle {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  width: 8px;
+}
+
+.taskListCell:last-of-type .columnHandle {
+  right: 4px;
+}
+
+.panelHandle::after,
+.columnHandle::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  width: 2px;
+}
+
+.panelHandle::after {
+  right: 3px;
+}
+
+.panelHandle:is(:hover, :focus-visible, :active)::after,
+.columnHandle:is(:hover, :focus-visible, :active)::after {
+  background: var(--mantine-primary-color-filled);
+}
+
+.progressHandle {
+  position: absolute;
+  top: calc(var(--gantt-row-height) - 8px);
+  transform: translate(-50%, -50%);
+  width: 12px;
+  height: 12px;
+  background: var(--mantine-color-body);
+  border: 2px solid var(--mantine-primary-color-filled);
+  border-radius: 50%;
+  box-shadow: var(--mantine-shadow-xs);
+}
+
+.progressHandle:focus-visible {
+  outline: 2px solid var(--mantine-primary-color-filled);
+  outline-offset: 2px;
+}
+
+.taskBar:not([data-movable]) {
+  cursor: default;
+}
+
+.taskListRow[data-hovered],
+.timelineRow[data-hovered] {
+  background: var(--mantine-primary-color-light);
+}
+
+.timelineRow[data-dimmed] .taskBar,
+.dependencyLine[data-dimmed] {
+  opacity: 0.35;
+}
+
+.timelineRow[data-related] .taskBar {
+  outline: 2px solid var(--mantine-primary-color-filled);
+  outline-offset: 1px;
+}
+
+.dependencyLine[data-highlighted] {
+  stroke: var(--mantine-primary-color-filled);
+  stroke-width: 3;
 }

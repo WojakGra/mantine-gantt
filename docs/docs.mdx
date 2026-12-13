@@ -9,6 +9,85 @@ import * as demos from './demos';
 
 <Demo data={demos.usage} />
 
+## Editing and history
+
+Drag the circle below a task to change its progress. Move **Build** to the right, then undo
+the move to restore both **Build** and **Test**. Completed tasks in this example keep their dates.
+Try extending an unfinished task beyond ten days to see the validation message.
+
+<Demo data={demos.editing} />
+
+### Resizing and progress
+
+Enable `resizableTaskList` and `resizableColumns` independently. Drag the divider or a header edge,
+or focus a separator and use the arrow keys. `onTaskListWidthChange(width)` and
+`onColumnResize(index, width)` report committed pixel widths. A manual column resize freezes the
+other widths. Scroll horizontally inside the list if the columns exceed the panel width.
+
+`withProgressDrag` adds a slider for each editable regular task. `progressStep` defaults to one
+percentage point. Arrow keys adjust the value and Home and End select 0 and 100. Escape cancels
+a drag. An accepted edit calls `onProgressChange(task, progress)`, `onTaskUpdate` and
+`onTasksChange` with change type `progress`. Hovering a row highlights both panes by default.
+Set `highlightHoveredRow={false}` to disable this. `highlightDependencies` emphasizes direct
+predecessors, successors and connecting arrows.
+
+### Permissions and validation
+
+Use `withTaskDrag`, `withTaskResize`, `withLinkCreate`, `withLinkDelete`, `withZoom` and
+`withPan` to turn off individual interactions. Pan controls mouse gestures and leaves native
+scrolling available. `readOnly` disables task and link changes. Restrict individual tasks with
+`canMoveTask`, `canResizeTask`, `canChangeProgress`, `canCreateLink(from, to)` and
+`canDeleteLink(from, to, type)`. These permissions govern direct edits.
+
+To validate automatic shifts too, use `onBeforeTaskChange({ task, nextTask, change })`.
+It runs synchronously for each changed task in input order until a callback returns `false`.
+That rejects the entire operation and skips all change notifications. Use `change.updated`
+to inspect the proposed batch.
+
+### Undo and redo
+
+`useGanttHistory(initialTasks, { limit: 50 })` stores immutable task lists. A cascade occupies one
+step. Use `history.undo()`, `history.redo()`, `history.canUndo`, `history.canRedo` and
+`history.reset(newTasks)`. Pass `{...history.ganttProps}` to wire up controlled data and keyboard
+shortcuts, or pass `tasks={history.tasks}`, `onTasksChange={history.setTasks}` and
+`onKeyDown={history.onKeyDown}` individually. With focus inside the chart, Ctrl/Cmd+Z undoes
+and Ctrl/Cmd+Shift+Z or Ctrl+Y redoes. Text inputs keep their native shortcuts.
+
+### Toolbar
+
+Use `withToolbar` or render `<GanttToolbar controller={controller} />` next to a chart that uses
+the same `useGantt()` controller. Type part of a task name and press Enter to select and reveal
+the next match. An empty search clears selection. The toolbar also supports Today, zoom, fit,
+day/week/month modes, expanding and collapsing all groups and browser fullscreen.
+For controlled views, pair `viewMode` with `onViewModeChange`. Translate controls with
+`toolbarLabels` or the standalone toolbar's `labels` prop.
+
+## Custom bars, tooltips and controls
+
+Extend `GanttTask` with your own fields. The component infers the type from `tasks` or
+`defaultTasks`. You can also specify it explicitly with `<Gantt<ProjectTask>>`.
+Use `GanttColumn<ProjectTask>` for columns declared outside the component.
+
+`renderTaskBar` replaces the label on regular bars and keeps the built-in progress, keyboard,
+resize and linking controls. Use non-interactive content inside the bar. `renderTaskTooltip`
+enables a tooltip for regular bars, summaries and milestones. Return `null` to skip a tooltip.
+Both callbacks receive the task, calendar span and flags for selection, dragging, critical path,
+summaries and milestones.
+
+<Demo data={demos.controller} />
+
+Create one `useGantt()` controller per chart and pass it to `controller`.
+
+- `scrollToToday()`, `scrollToDate(date)` and `scrollToTask(id)` work repeatedly. Scrolling to a
+  hidden task expands its ancestors.
+- `zoomIn()`, `zoomOut()` and `fitToView()` report the base width through `onColumnWidthChange`.
+  Fitting uses the current timeline viewport and date bounds including padding. At small scales,
+  headers group days into weeks or months.
+- `expandAll()`, `collapseAll()`, `expandTask(id)` and `collapseTask(id)` report changed parents
+  through `onToggleExpand`.
+- `selectTask(id)` and `clearSelection()` update selection. To control it externally, pass
+  `selectedTaskId` and `onSelectedTaskIdChange` together.
+
 ## Custom columns & click-to-open modal
 
 Pass `columns` to customize the left panel (the default columns are Task Name, Start,
@@ -102,6 +181,10 @@ With `autoSchedule`, moving or resizing a task pushes every finish-to-start succ
 starts before its predecessors end. The cascade is transitive (a whole chain shifts together) and
 picks the latest predecessor when a task has several dependencies. It works with drags, resizes
 and keyboard nudges alike. Turned off by default.
+
+Use `autoSchedule="successors"` to check the edited task and its successors, including dependencies
+through parent summaries. Other branches keep their dates. Both `autoSchedule={true}` and
+`autoSchedule="all"` also repair pre-existing conflicts elsewhere in the schedule.
 
 <Demo data={demos.autoSchedule} />
 
@@ -214,6 +297,23 @@ const [tasks, setTasks] = useState(initialTasks);
 ```
 
 `onTaskUpdate`, `onLinkCreate` and `onLinkDelete` keep working in both modes - they fire
-alongside `onTasksChange`, not instead of it.
+alongside `onTasksChange`.
+
+The second argument of `onTasksChange(next, change)` describes one edit. `change.updated` and
+`change.previous` contain matching tasks in input order, including automatic shifts. Derived
+summary spans are computed at render time and do not change the stored parent task.
+`change.type` is `move`, `resize`, `progress`, `link-create` or `link-delete`. `change.source` is `pointer` or
+`keyboard`. `change.taskId` identifies the edited task, or the target of a link.
+
+```tsx
+<Gantt
+  tasks={tasks}
+  autoSchedule="successors"
+  onTasksChange={(next, change) => {
+    setTasks(next);
+    saveTasks(change.updated);
+  }}
+/>
+```
 
 Migrating from 0.2.x: `<Gantt tasks={x} />` becomes `<Gantt defaultTasks={x} />`.

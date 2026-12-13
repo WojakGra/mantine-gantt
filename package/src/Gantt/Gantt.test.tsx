@@ -2,7 +2,7 @@ import React, { StrictMode } from 'react';
 import { act, fireEvent, render as renderPlain } from '@testing-library/react';
 import { createTheme, MantineProvider } from '@mantine/core';
 import { render, screen } from '@mantine-tests/core';
-import { Gantt, GanttTask } from './index';
+import { Gantt, GanttTask, useGantt, GanttToolbar, useGanttHistory } from './index';
 
 // jsdom has no PointerEvent, so fireEvent.pointer* drops clientX. Dispatch a plain bubbling
 // Event with clientX attached - React reads nativeEvent.clientX and native listeners read it too.
@@ -484,7 +484,10 @@ describe('link cycle guard', () => {
 
   it('still creates an acyclic link', () => {
     const onLinkCreate = jest.fn();
-    const { container } = render(<Gantt defaultTasks={mockTasks} onLinkCreate={onLinkCreate} />);
+    const onTasksChange = jest.fn();
+    const { container } = render(
+      <Gantt defaultTasks={mockTasks} onLinkCreate={onLinkCreate} onTasksChange={onTasksChange} />
+    );
     // 1 -> 3 adds no cycle (3 depends on 2 depends on 1).
     const source = container.querySelector('[data-task-id="1"]')!;
     const target = container.querySelector('[data-task-id="3"]')!;
@@ -497,6 +500,13 @@ describe('link cycle guard', () => {
     delete (document as any).elementFromPoint;
 
     expect(onLinkCreate).toHaveBeenCalledWith('1', '3');
+    expect(onTasksChange.mock.calls[0][1]).toEqual({
+      taskId: '3',
+      type: 'link-create',
+      source: 'pointer',
+      previous: [mockTasks[2]],
+      updated: [{ ...mockTasks[2], dependencies: ['2', '1'] }],
+    });
   });
 });
 
@@ -1099,6 +1109,13 @@ describe('auto-scheduling', () => {
     fireEvent.keyDown(container.querySelector('[data-task-id="a"]')!, { key: 'ArrowRight' });
 
     const next = onTasksChange.mock.calls[0][0] as GanttTask[];
+    expect(onTasksChange.mock.calls[0][1]).toEqual({
+      taskId: 'a',
+      type: 'move',
+      source: 'keyboard',
+      previous: chain,
+      updated: next,
+    });
     // a moved to Feb 2 → b pushed to Feb 4 (day after a's end), c to Feb 6.
     expect(next.find((t) => t.id === 'b')!.startDate).toBe('2026-02-04');
     expect(next.find((t) => t.id === 'c')!.startDate).toBe('2026-02-06');
@@ -1416,6 +1433,13 @@ describe('typed dependencies', () => {
     fireEvent.click(container.querySelector('path[class*="dependencyLine"][data-hit]')!);
     expect(onLinkDelete).toHaveBeenCalledWith('A', 'B', 'SS');
     expect(onTasksChange.mock.calls[0][0][1].dependencies).toEqual([]);
+    expect(onTasksChange.mock.calls[0][1]).toEqual({
+      type: 'link-delete',
+      taskId: 'B',
+      source: 'pointer',
+      previous: [tasks[1]],
+      updated: [onTasksChange.mock.calls[0][0][1]],
+    });
     expect(container.querySelector(visibleLine)).toBeNull();
   });
 
@@ -1600,4 +1624,378 @@ describe('fresh task, labels, link keyboard deletion, column virtualization', ()
       width.mockRestore();
     }
   });
+});
+
+describe('Gantt extensions', () => {
+  it('passes custom fields through the renderers, columns and change report', () => {
+    const task = { ...mockTasks[0], owner: 'Sam' };
+    const owners: string[] = [];
+    const bar = ({ task: item }: { task: typeof task }) => <strong>{item.owner}</strong>;
+    const tooltip = jest.fn(({ task: item }: { task: typeof task }) => item.owner);
+    const chart = (owner: string) => (
+      <Gantt<typeof task>
+        tasks={[{ ...task, owner }]}
+        columns={[{ header: 'Owner', render: (item, _, row) => item.owner + row.task.owner }]}
+        renderTaskBar={bar}
+        renderTaskTooltip={tooltip}
+        onTasksChange={(next, change) =>
+          owners.push(next[0].owner, change.previous[0].owner, change.updated[0].owner)
+        }
+      />
+    );
+    const { container, rerender } = render(chart('Sam'));
+    expect(container.querySelector('strong')).toHaveTextContent('Sam');
+    rerender(chart('Jo'));
+    expect(container.querySelector('strong')).toHaveTextContent('Jo');
+    expect(tooltip).toHaveLastReturnedWith('Jo');
+    expect(screen.getByText('JoJo')).toBeInTheDocument();
+    fireEvent.keyDown(container.querySelector('[data-task-id="1"]')!, { key: 'ArrowRight' });
+    expect(owners).toEqual(['Jo', 'Jo', 'Jo']);
+  });
+
+  it('infers task fields and reports only the resized task', () => {
+    const tasks = mockTasks.map((task) => ({ ...task, owner: 'Sam' }));
+    const changed = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={tasks}
+        renderTaskBar={({ task }) => task.owner}
+        onTasksChange={(_, change) =>
+          changed(
+            change.updated.map((task) => task.owner),
+            change.type,
+            change.source
+          )
+        }
+      />
+    );
+    const handle = container.querySelector('.mantine-Gantt-resizeHandle')!;
+    pointer(handle, 'pointerdown', 100);
+    pointer(document, 'pointermove', 140);
+    pointer(document, 'pointerup', 140);
+    expect(changed).toHaveBeenCalledWith(['Sam'], 'resize', 'pointer');
+  });
+
+  it('reveals hidden tasks, repeats scroll commands and manages selection', () => {
+    let api: ReturnType<typeof useGantt>;
+    function Chart() {
+      api = useGantt();
+      return (
+        <Gantt
+          controller={api}
+          defaultExpandedIds={[]}
+          startDate={new Date(2026, 1, 1)}
+          tasks={[
+            mockTasks[0],
+            { ...mockTasks[1], parentId: '1' },
+            { ...mockTasks[2], parentId: '2' },
+          ]}
+        />
+      );
+    }
+    const { container, unmount } = render(<Chart />);
+    const body = container.querySelector('.mantine-Gantt-timelineBody') as HTMLElement;
+    const child = () => container.querySelector('[data-task-id="3"]');
+    expect(child()).toBeNull();
+    act(() => api.scrollToTask('3'));
+    expect(body.scrollLeft).toBe(240);
+    body.scrollLeft = 0;
+    act(() => api.scrollToTask('3'));
+    expect(body.scrollLeft).toBe(240);
+    act(() => api.selectTask('3'));
+    expect(child()).toHaveAttribute('data-selected');
+    act(() => api.clearSelection());
+    expect(child()).not.toHaveAttribute('data-selected');
+    act(() => api.collapseAll());
+    expect(child()).toBeNull();
+    act(() => api.expandAll());
+    expect(child()).toBeInTheDocument();
+    act(() => api.collapseTask('2'));
+    expect(child()).toBeNull();
+    act(() => api.expandTask('2'));
+    expect(child()).toBeInTheDocument();
+    unmount();
+    expect(() => api.zoomIn()).not.toThrow();
+  });
+
+  it('fits a long timeline when the parent echoes the new width', () => {
+    let api: ReturnType<typeof useGantt>;
+    function Chart() {
+      api = useGantt();
+      const [width, setWidth] = React.useState(40);
+      return (
+        <Gantt
+          controller={api}
+          tasks={mockTasks}
+          viewMode="week"
+          columnWidth={width}
+          onColumnWidthChange={setWidth}
+          startDate={new Date(2026, 0, 1)}
+          endDate={new Date(2026, 11, 31)}
+        />
+      );
+    }
+    const { container } = render(<Chart />);
+    const body = container.querySelector('.mantine-Gantt-timelineBody')!;
+    Object.defineProperty(body, 'clientWidth', { value: 200 });
+    act(() => api.fitToView());
+    expect(container.querySelector('.mantine-Gantt-timelineContent')).toHaveStyle({
+      width: '200px',
+    });
+  });
+
+  it.each(['day', 'week', 'month'] as const)(
+    'fits the inclusive date range in %s mode',
+    (viewMode) => {
+      let api: ReturnType<typeof useGantt>;
+      const onZoom = jest.fn();
+      function Chart() {
+        api = useGantt();
+        return (
+          <Gantt
+            controller={api}
+            viewMode={viewMode}
+            tasks={mockTasks}
+            onColumnWidthChange={onZoom}
+            startDate={new Date(2026, 1, 1)}
+            endDate={new Date(2026, 1, 20)}
+          />
+        );
+      }
+      const { container } = render(<Chart />);
+      const body = container.querySelector('.mantine-Gantt-timelineBody') as HTMLElement;
+      Object.defineProperty(body, 'clientWidth', { value: 100 });
+      act(() => api.zoomIn());
+      expect(onZoom).toHaveBeenLastCalledWith(44);
+      act(() => api.zoomOut());
+      expect(onZoom).toHaveBeenLastCalledWith(40);
+      body.scrollLeft = 80;
+      act(() => api.fitToView());
+      expect(body.scrollLeft).toBe(0);
+      expect(container.querySelector('.mantine-Gantt-timelineContent')).toHaveStyle({
+        width: '100px',
+      });
+      act(() => api.scrollToDate(new Date(2026, 1, 6)));
+      expect(body.scrollLeft).toBe(20);
+    }
+  );
+});
+
+describe('editing tools', () => {
+  it('resizes the list and keeps header and rows aligned when resizing a column', () => {
+    const panel = jest.fn();
+    const column = jest.fn();
+    const { container } = render(
+      <Gantt
+        tasks={mockTasks}
+        resizableTaskList
+        resizableColumns
+        onTaskListWidthChange={panel}
+        onColumnResize={column}
+      />
+    );
+    const handle = screen.getByRole('separator', { name: 'Resize task list' });
+    pointer(handle, 'pointerdown', 100);
+    pointer(handle, 'pointermove', 140);
+    expect(handle).toHaveAttribute('aria-valuenow', '500');
+    expect(panel).not.toHaveBeenCalled();
+    pointer(handle, 'pointerup', 140);
+    expect(panel).toHaveBeenCalledWith(500);
+    expect(container.querySelector('.mantine-Gantt-root')).toHaveStyle(
+      '--gantt-task-list-width: 500px'
+    );
+    const first = screen.getByRole('separator', { name: 'Resize column 1' });
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    expect(column).toHaveBeenCalledWith(0, 248);
+    expect(container.querySelector('.mantine-Gantt-taskListRow')).toHaveStyle({
+      gridTemplateColumns: '248px 90px 90px 80px',
+    });
+    expect(container.querySelector('.mantine-Gantt-taskListHeader')).toHaveStyle({
+      gridTemplateColumns: '248px 90px 90px 80px',
+    });
+  });
+
+  it('previews progress and commits once, supports keyboard and cancellation', () => {
+    const changed = jest.fn();
+    const progress = jest.fn();
+    render(
+      <Gantt
+        defaultTasks={[{ ...mockTasks[0], progress: 25 }]}
+        withProgressDrag
+        progressStep={5}
+        onTasksChange={changed}
+        onProgressChange={progress}
+      />
+    );
+    const slider = screen.getByRole('slider');
+    pointer(slider, 'pointerdown', 10);
+    pointer(slider, 'pointermove', 61);
+    expect(slider).toHaveAttribute('aria-valuenow', '50');
+    expect(changed).not.toHaveBeenCalled();
+    pointer(slider, 'pointerup', 61);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.calls[0][1]).toMatchObject({
+      type: 'progress',
+      source: 'pointer',
+      previous: [{ progress: 25 }],
+      updated: [{ progress: 50 }],
+    });
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ progress: 50 }), 50);
+    pointer(slider, 'pointerdown', 10);
+    pointer(slider, 'pointermove', 410);
+    fireEvent.keyDown(slider, { key: 'Escape' });
+    pointer(slider, 'pointerup', 410);
+    expect(changed).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    expect(slider).toHaveAttribute('aria-valuenow', '45');
+    fireEvent.keyDown(slider, { key: 'End' });
+    expect(slider).toHaveAttribute('aria-valuenow', '100');
+  });
+
+  it('rejects the entire cascade when a successor fails validation', () => {
+    const changed = jest.fn();
+    const update = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={mockTasks}
+        autoSchedule
+        onBeforeTaskChange={({ nextTask }) => nextTask.id !== '3'}
+        onTasksChange={changed}
+        onTaskUpdate={update}
+      />
+    );
+    const bar = container.querySelector('[data-task-id="1"]')!;
+    fireEvent.keyDown(bar, { key: 'ArrowRight' });
+    expect(changed).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(bar.getAttribute('aria-label')).toContain('2026-02-01');
+  });
+
+  it('checks row permissions independently for keyboard, pointer, progress and link deletion', () => {
+    const changed = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={mockTasks}
+        withProgressDrag
+        canMoveTask={(t) => t.id !== '1'}
+        canResizeTask={(t) => t.id === '1'}
+        canChangeProgress={(t) => t.id === '2'}
+        canDeleteLink={(from) => from.id === '2'}
+        withLinkCreate={false}
+        onTasksChange={changed}
+      />
+    );
+    const first = container.querySelector('[data-task-id="1"]')!;
+    const second = container.querySelector('[data-task-id="2"]')!;
+    expect(screen.getAllByRole('slider')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-hit]')).toHaveLength(1);
+    expect(container.querySelector('.mantine-Gantt-linkConnector')).toBeNull();
+    expect(second.querySelector('.mantine-Gantt-resizeHandle')).toBeNull();
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    fireEvent.keyDown(second, { key: 'ArrowRight', shiftKey: true });
+    pointer(first, 'pointerdown', 20);
+    pointer(document, 'pointermove', 100);
+    pointer(document, 'pointerup', 100);
+    expect(changed).not.toHaveBeenCalled();
+    fireEvent.keyDown(first, { key: 'ArrowRight', shiftKey: true });
+    expect(changed.mock.calls[0][1].type).toBe('resize');
+  });
+
+  it('does not fire link callbacks after a rejected edit', () => {
+    const changed = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={mockTasks}
+        canCreateLink={() => false}
+        onBeforeTaskChange={() => false}
+        onTasksChange={changed}
+        onLinkCreate={changed}
+        onLinkDelete={changed}
+      />
+    );
+    const source = container.querySelector('[data-task-id="1"]')!;
+    const target = container.querySelector('[data-task-id="3"]')!;
+    (document as any).elementFromPoint = () => target;
+    pointer(source.querySelector('.mantine-Gantt-linkConnector')!, 'pointerdown', 100);
+    pointer(document, 'pointermove', 300);
+    pointer(document, 'pointerup', 300);
+    delete (document as any).elementFromPoint;
+    fireEvent.click(container.querySelector('[data-hit]')!);
+    expect(changed).not.toHaveBeenCalled();
+    expect(container.querySelectorAll('[data-hit]')).toHaveLength(2);
+  });
+
+  it('highlights matching rows and only adjacent tasks and links', () => {
+    const { container } = render(<Gantt tasks={mockTasks} highlightDependencies />);
+    const row = container.querySelector('.mantine-Gantt-taskListRow')!;
+    fireEvent.mouseEnter(row);
+    expect(container.querySelectorAll('[data-hovered]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-related]')).toHaveLength(2);
+    expect(container.querySelectorAll('path[data-highlighted]')).toHaveLength(1);
+    expect(container.querySelectorAll('.mantine-Gantt-timelineRow[data-dimmed]')).toHaveLength(1);
+    fireEvent.mouseLeave(row);
+    expect(container.querySelector('[data-related]')).toBeNull();
+  });
+
+  it('undoes a cascade as one step, supports redo and discards a stale future', () => {
+    function Demo() {
+      const history = useGanttHistory(mockTasks, { limit: 1 });
+      return <Gantt {...history.ganttProps} autoSchedule withToolbar />;
+    }
+    const { container } = render(<Demo />);
+    const first = container.querySelector('[data-task-id="1"]')!;
+    const last = container.querySelector('[data-task-id="3"]')!;
+    const initial = last.getAttribute('aria-label');
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    const next = last.getAttribute('aria-label');
+    expect(next).not.toBe(initial);
+    fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'z', ctrlKey: true });
+    expect(last.getAttribute('aria-label')).toBe(next);
+    fireEvent.keyDown(first, { key: 'z', ctrlKey: true });
+    expect(last.getAttribute('aria-label')).toBe(initial);
+    fireEvent.keyDown(first, { key: 'Z', metaKey: true, shiftKey: true });
+    expect(last.getAttribute('aria-label')).toBe(next);
+    fireEvent.keyDown(first, { key: 'z', ctrlKey: true });
+    fireEvent.keyDown(first, { key: 'ArrowLeft' });
+    fireEvent.keyDown(first, { key: 'y', ctrlKey: true });
+    expect(first.getAttribute('aria-label')).toContain('2026-01-31');
+  });
+
+  it('connects an external toolbar to the chart, expands search matches and switches view', () => {
+    function Demo() {
+      const controller = useGantt();
+      return (
+        <>
+          <GanttToolbar controller={controller} />
+          <Gantt
+            controller={controller}
+            withZoom={false}
+            tasks={[mockTasks[0], { ...mockTasks[1], parentId: '1' }]}
+            defaultExpandedIds={[]}
+          />
+        </>
+      );
+    }
+    const { container } = render(<Demo />);
+    expect(screen.queryByText('Fit to view')).toBeNull();
+    fireEvent.click(screen.getByText('Month'));
+    expect(screen.getByRole('button', { name: 'Month' })).toHaveAttribute('aria-pressed', 'true');
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: 'requirements' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(container.querySelector('[data-task-id="2"]')).toHaveAttribute('data-selected');
+    fireEvent.change(input, { target: { value: 'missing' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByText('No matching task')).toBeInTheDocument();
+  });
+});
+
+it('shortens a partial month header while preserving its full date', () => {
+  const { container } = render(
+    <Gantt startDate={new Date(2026, 1, 22)} endDate={new Date(2026, 2, 31)} columnWidth={11} />
+  );
+  const months = container.querySelectorAll('.mantine-Gantt-weekHeaderCell');
+  expect(months[0]).toHaveTextContent(/^Feb$/);
+  expect(months[0]).toHaveAttribute('title', 'February 2026');
+  expect(months[1]).toHaveTextContent('March 2026');
 });

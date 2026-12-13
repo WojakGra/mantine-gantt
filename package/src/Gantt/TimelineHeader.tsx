@@ -49,7 +49,7 @@ function TimelineHeaderComponent({
 
   // Generate month headers for month view
   const monthHeaders = useMemo(() => {
-    const months: Array<{ label: string; days: number }> = [];
+    const months: Array<{ label: string; fullLabel: string; width: number }> = [];
     let current = startDate.startOf('month');
 
     while (current.isBefore(endDate) || current.isSame(endDate, 'month')) {
@@ -58,15 +58,22 @@ function TimelineHeaderComponent({
       const actualStart = current.isBefore(startDate) ? startDate : current;
       const days = actualEnd.diff(actualStart, 'day') + 1;
 
-      months.push({
-        label: formatDate(current, locale, { month: 'long', year: 'numeric' }),
-        days,
-      });
+      // A partial month at either edge can be much narrower than a full month.
+      const width = days * columnWidth;
+      const fullLabel = formatDate(current, locale, { month: 'long', year: 'numeric' });
+      const label =
+        width >= 130
+          ? fullLabel
+          : formatDate(current, locale, {
+              month: width < 40 ? 'narrow' : 'short',
+              year: width >= 88 ? 'numeric' : undefined,
+            });
+      months.push({ width, fullLabel, label });
       current = current.add(1, 'month').startOf('month');
     }
 
     return months;
-  }, [startDate, endDate, locale]);
+  }, [startDate, endDate, locale, columnWidth]);
 
   return (
     <div {...getStyles('timelineHeaderInner', { style: { width: totalWidth } })}>
@@ -75,7 +82,8 @@ function TimelineHeaderComponent({
         {monthHeaders.map((month, index) => (
           <div
             key={index}
-            {...getStyles('weekHeaderCell', { style: { width: month.days * columnWidth } })}
+            title={month.fullLabel}
+            {...getStyles('weekHeaderCell', { style: { width: month.width } })}
           >
             {month.label}
           </div>

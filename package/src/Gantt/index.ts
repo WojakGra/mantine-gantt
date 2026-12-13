@@ -2,6 +2,8 @@ export { Gantt } from './Gantt';
 
 export type {
   GanttProps,
+  GanttChange,
+  GanttTaskRenderContext,
   GanttTask,
   GanttColumn,
   GanttMarker,
@@ -30,3 +32,12 @@ export {
   getTaskSpan,
   isWeekend,
 } from './utils';
+
+export { useGantt, type GanttController } from './use-gantt';
+export { useGanttHistory } from './use-gantt-history';
+export {
+  GanttToolbar,
+  type GanttToolbarProps,
+  type GanttToolbarLabels,
+  type GanttToolbarFactory,
+} from './GanttToolbar';
