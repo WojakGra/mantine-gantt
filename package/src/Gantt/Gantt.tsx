@@ -393,21 +393,23 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     );
   });
 
+  // Latest requested set: controller calls made in one handler build on each other before
+  // React renders any of them.
+  const collapsedRef = useRef(collapsedIds);
+  const setExpanded = useCallbackRef((ids: string[], expanded: boolean) => {
+    const changed = ids.filter((id) => collapsedRef.current.has(id) === expanded);
+    if (!changed.length) {
+      return;
+    }
+    const next = new Set(collapsedRef.current);
+    changed.forEach((id) => (expanded ? next.delete(id) : next.add(id)));
+    collapsedRef.current = next;
+    setCollapsedIds(next);
+    changed.forEach((id) => onToggleExpand?.(id, expanded));
+  });
   const toggleExpand = useCallback(
-    (taskId: string) => {
-      // A currently collapsed row is about to become expanded.
-      onToggleExpand?.(taskId, collapsedIds.has(taskId));
-      setCollapsedIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(taskId)) {
-          next.delete(taskId);
-        } else {
-          next.add(taskId);
-        }
-        return next;
-      });
-    },
-    [onToggleExpand, collapsedIds]
+    (taskId: string) => setExpanded([taskId], collapsedRef.current.has(taskId)),
+    [setExpanded]
   );
 
   // Visible rows in render order; parents carry their computed envelope schedule.
@@ -503,6 +505,12 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
       type: GanttDependencyType,
       source: GanttChange['source']
     ) => {
+      const from = tasks.find((task) => task.id === fromTaskId);
+      const to = tasks.find((task) => task.id === toTaskId);
+      // Rechecked here: the answer may have changed since the hit area was rendered.
+      if (!from || !to || canDeleteLink?.(from, to, type) === false) {
+        return;
+      }
       const accepted = setTasks(
         tasks.map((task) =>
           task.id === toTaskId
@@ -521,7 +529,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
         onLinkDelete?.(fromTaskId, toTaskId, type);
       }
     },
-    [tasks, setTasks, onLinkDelete]
+    [tasks, setTasks, onLinkDelete, canDeleteLink]
   );
 
   // Calculate timeline bounds
@@ -714,6 +722,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
       : typeof scrollTo === 'object' && scrollTo
         ? `task:${scrollTo.taskId}`
         : scrollTo;
+  // Task to scroll to once its collapsed ancestors have expanded.
+  const pendingScroll = useRef<string | null>(null);
   const scroll = (scrollTo: GanttProps['scrollTo']) => {
     const body = timelineBodyRef.current;
     if (!scrollTo || !body) {
@@ -732,6 +742,11 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
       }
       date = dayjs(rows[rowIndex].startDate);
     }
+    // A newer request replaces the pending one. A task is kept pending, because the expansion
+    // about to render may move its row.
+    if (pendingScroll.current !== null) {
+      pendingScroll.current = rowIndex === -1 ? null : rows[rowIndex].task.id;
+    }
     // One column of context to the left of the target.
     body.scrollLeft = dateToPixel(date, bounds.start, effectiveColumnWidth) - effectiveColumnWidth;
     if (rowIndex >= 0) {
@@ -743,7 +758,6 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   };
   useEffect(() => scroll(scrollTo), [scrollToKey]);
 
-  const pendingScroll = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (pendingScroll.current !== null) {
       scroll({ taskId: pendingScroll.current });
@@ -751,24 +765,6 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     }
   }, [rows]);
 
-  const setExpanded = (ids: string[], expanded: boolean) => {
-    const changed = ids.filter((id) => collapsedIds.has(id) === expanded);
-    if (!changed.length) {
-      return;
-    }
-    setCollapsedIds((prev) => {
-      const next = new Set(prev);
-      for (const id of changed) {
-        if (expanded) {
-          next.delete(id);
-        } else {
-          next.add(id);
-        }
-      }
-      return next;
-    });
-    changed.forEach((id) => onToggleExpand?.(id, expanded));
-  };
   const parentIds = () =>
     buildTaskTree(tasks, new Set())
       .filter((row) => row.hasChildren)

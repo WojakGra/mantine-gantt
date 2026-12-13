@@ -778,6 +778,27 @@ describe('applyAutoSchedule', () => {
       ];
       expect(applyAutoSchedule(tasks, 'x')).toBe(tasks);
     });
+
+    it.each(['all', 'successors'] as const)(
+      "a parent's ignored dependency doesn't cancel the link back to it (%s)",
+      (scope) => {
+        const tasks = [
+          t('x', { startDate: '2026-03-05', dependencies: ['p'] }),
+          t('c', { parentId: 'p', startDate: '2026-03-10' }), // Mar 10–11
+          t('p', { startDate: '2026-03-01', dependencies: ['x'] }),
+        ];
+        expect(applyAutoSchedule(tasks, 'c', undefined, scope)[0].startDate).toBe('2026-03-12');
+      }
+    );
+  });
+
+  it('schedules tasks with a cyclic parentId as the leaves they render as', () => {
+    const tasks = [
+      t('x'), // Mar 2–3
+      t('a', { parentId: 'b', dependencies: ['x'] }),
+      t('b', { parentId: 'a' }),
+    ];
+    expect(applyAutoSchedule(tasks, 'x')[1].startDate).toBe('2026-03-04');
   });
 });
 

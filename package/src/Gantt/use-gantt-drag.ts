@@ -297,18 +297,18 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     }
 
     const dragged = tasks.find((t) => t.id === drag.taskId);
-    const isMilestone = dragged?.type === 'milestone';
     // Milestones have no length: resize is a no-op (TaskBar hides the handles too).
-    if (isMilestone && drag.type !== 'move') {
+    if (!dragged || (dragged.type === 'milestone' && drag.type !== 'move')) {
       return;
     }
 
     const dragType = drag.type;
-    let next = tasks.map((task) =>
-      task.id === drag.taskId
-        ? { ...task, ...shiftTask(task, dragType, days, isNonWorkingDay) }
-        : task
-    );
+    const shifted = shiftTask(dragged, dragType, days, isNonWorkingDay);
+    // Clamped to the same schedule (a one-day task can't shrink): nothing to emit or cascade.
+    if (shifted.startDate === dragged.startDate && shifted.duration === dragged.duration) {
+      return;
+    }
+    let next = tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task));
 
     // Cascade successors so their dependencies still hold.
     if (autoSchedule) {
@@ -363,14 +363,18 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     (commitDrag: boolean) => {
       const drag = dragRef.current;
       detach();
+      // Release the drag before `commit`: a consumer callback that throws there must not leave
+      // it owned, or no later drag could start.
+      dragRef.current = null;
+      setState(null);
 
       if (drag && drag.moved) {
         if (commitDrag) {
-          commit(drag);
           // Swallow the click that follows a real drag (see didDrag).
           requestAnimationFrame(() => {
             didDragRef.current = false;
           });
+          commit(drag);
         } else {
           // Cancelled by Escape: the pointer is still down, so swallow the click that
           // follows the eventual pointerup instead.
@@ -387,9 +391,6 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       } else {
         didDragRef.current = false;
       }
-
-      dragRef.current = null;
-      setState(null);
     },
     [commit, detach]
   );

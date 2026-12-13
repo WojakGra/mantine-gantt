@@ -1,5 +1,6 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Box } from '@mantine/core';
+import { useCallbackRef } from '@mantine/hooks';
 
 interface DragControlProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'onChange'> {
   role: 'separator' | 'slider';
@@ -26,10 +27,25 @@ export function DragControl({
 }: DragControlProps) {
   const drag = useRef<{ x: number; value: number; id: number; next: number } | null>(null);
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
-  const cancel = () => {
+  const cancel = useCallbackRef(() => {
     drag.current = null;
     onPreview?.(null);
+  });
+  // A second finger on the handle must not cancel the drag of the first.
+  const cancelOwn = (e: React.PointerEvent) => {
+    if (drag.current?.id === e.pointerId) {
+      cancel();
+    }
   };
+  // A removed handle gets no lostpointercapture, and the preview lives in the parent.
+  useEffect(
+    () => () => {
+      if (drag.current) {
+        cancel();
+      }
+    },
+    [cancel]
+  );
   return (
     <Box
       {...props}
@@ -70,8 +86,8 @@ export function DragControl({
           onChange(active.next, 'pointer');
         }
       }}
-      onPointerCancel={cancel}
-      onLostPointerCapture={cancel}
+      onPointerCancel={cancelOwn}
+      onLostPointerCapture={cancelOwn}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           cancel();
@@ -92,7 +108,8 @@ export function DragControl({
         }
         e.preventDefault();
         e.stopPropagation();
-        if (next !== value) {
+        // While a pointer drags, its release would overwrite the keyboard edit.
+        if (!drag.current && next !== value) {
           onChange(next, 'keyboard');
         }
       }}

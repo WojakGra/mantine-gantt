@@ -427,20 +427,11 @@ export function wouldCreateCycle(tasks: GanttTask[], fromId: string, toId: strin
 }
 
 /**
- * Build the ordered list of visible rows from the flat task list. Depth-first:
- * parent, then its children recursively, stable within siblings by input order.
- * An unknown, self-referencing, or cycle-closing parentId demotes the task to a
- * root (same tolerance as unknown dependency ids in getCriticalPath). Rows inside
- * a collapsed subtree are omitted.
+ * Task id → parent id, for the links that actually form the tree: unknown and self-referencing
+ * ones are dropped, as is every link whose chain of parents loops back on itself.
  */
-export function buildTaskTree(
-  tasks: GanttTask[],
-  collapsedIds: Set<string>,
-  isNonWorkingDay?: IsNonWorkingDay
-): GanttTreeRow[] {
+function getParentLinks(tasks: GanttTask[]): Map<string, string> {
   const ids = new Set(tasks.map((t) => t.id));
-
-  // Valid parent links; unknown/self links are dropped up front.
   const parentOf = new Map<string, string>();
   tasks.forEach((t) => {
     if (t.parentId && t.parentId !== t.id && ids.has(t.parentId)) {
@@ -448,7 +439,6 @@ export function buildTaskTree(
     }
   });
 
-  // A task whose parent chain loops back on itself becomes a root.
   const isCyclic = (id: string): boolean => {
     const seen = new Set<string>([id]);
     let current = parentOf.get(id);
@@ -461,12 +451,27 @@ export function buildTaskTree(
     }
     return false;
   };
+  return new Map(Array.from(parentOf).filter(([id]) => !isCyclic(id)));
+}
 
+/**
+ * Build the ordered list of visible rows from the flat task list. Depth-first:
+ * parent, then its children recursively, stable within siblings by input order.
+ * An unknown, self-referencing, or cycle-closing parentId demotes the task to a
+ * root (same tolerance as unknown dependency ids in getCriticalPath). Rows inside
+ * a collapsed subtree are omitted.
+ */
+export function buildTaskTree(
+  tasks: GanttTask[],
+  collapsedIds: Set<string>,
+  isNonWorkingDay?: IsNonWorkingDay
+): GanttTreeRow[] {
+  const parentOf = getParentLinks(tasks);
   const childrenOf = new Map<string, GanttTask[]>();
   const roots: GanttTask[] = [];
   tasks.forEach((t) => {
     const parentId = parentOf.get(t.id);
-    if (parentId !== undefined && !isCyclic(t.id)) {
+    if (parentId !== undefined) {
       const children = childrenOf.get(parentId) ?? [];
       children.push(t);
       childrenOf.set(parentId, children);
@@ -729,21 +734,14 @@ export function applyAutoSchedule<T extends GanttTask>(
 ): T[] {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const next = new Map(byId);
-  const parents = new Set(
-    tasks
-      .filter((t) => t.parentId && byId.has(t.parentId) && t.id !== t.parentId)
-      .map((t) => t.parentId!)
-  );
+  // The same links the rows are rendered from, so a task drawn as a leaf is scheduled as one.
+  const parentOf = getParentLinks(tasks);
+  const parents = new Set(parentOf.values());
   const children = new Map<string, string[]>();
   // A dependency on one's own ancestor is self-referential (the envelope contains the task)
   // and would close a cycle with the child → parent edges below: ignored.
   const isAncestor = (ancestorId: string, id: string) => {
-    const visited = new Set<string>();
-    for (let p = byId.get(id)?.parentId; p && parents.has(p); p = byId.get(p)?.parentId) {
-      if (visited.has(p)) {
-        break;
-      }
-      visited.add(p);
+    for (let p = parentOf.get(id); p !== undefined; p = parentOf.get(p)) {
       if (p === ancestorId) {
         return true;
       }
@@ -752,21 +750,21 @@ export function applyAutoSchedule<T extends GanttTask>(
   };
 
   // Successor edges, plus child → parent: a child is settled before its parent's envelope is
-  // read, so before anything that depends on the parent.
-  const edges = buildSuccessorMap(tasks);
-  edges.forEach((succs, id) =>
-    edges.set(
-      id,
-      succs.filter((s) => !parents.has(s) && !isAncestor(id, s))
-    )
+  // read, so before anything that depends on the parent. Ignored dependencies go first: left
+  // in, they could close a cycle and take a valid edge down with them.
+  const edges = buildSuccessorMap(
+    tasks.map((t) => ({
+      ...t,
+      dependencies: parents.has(t.id)
+        ? []
+        : t.dependencies?.filter((dep) => !isAncestor(normalizeDependency(dep).taskId, t.id)),
+    }))
   );
-  tasks.forEach((t) => {
-    if (t.parentId && parents.has(t.parentId)) {
-      const group = children.get(t.parentId) ?? [];
-      group.push(t.id);
-      children.set(t.parentId, group);
-      edges.set(t.id, [...(edges.get(t.id) ?? []), t.parentId]);
-    }
+  parentOf.forEach((parentId, id) => {
+    const group = children.get(parentId) ?? [];
+    group.push(id);
+    children.set(parentId, group);
+    edges.set(id, [...(edges.get(id) ?? []), parentId]);
   });
 
   const order = topologicalOrder(tasks, edges);

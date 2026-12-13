@@ -1990,6 +1990,247 @@ describe('editing tools', () => {
   });
 });
 
+describe('interrupted and repeated edits', () => {
+  const progressTask = { ...mockTasks[0], progress: 25 };
+
+  it('keeps dragging usable after a validation callback throws', () => {
+    const changed = jest.fn();
+    const onError = jest.fn((e: ErrorEvent) => e.preventDefault());
+    window.addEventListener('error', onError);
+    let fail = true;
+    const { container } = render(
+      <Gantt
+        defaultTasks={[mockTasks[0]]}
+        onBeforeTaskChange={() => {
+          if (fail) {
+            throw new Error('validation failed');
+          }
+        }}
+        onTasksChange={changed}
+      />
+    );
+    const bar = container.querySelector('[data-task-id="1"]')!;
+    const dragBar = () => {
+      pointer(bar, 'pointerdown', 100);
+      pointer(document, 'pointermove', 200);
+      pointer(document, 'pointerup', 200);
+    };
+    dragBar();
+    window.removeEventListener('error', onError);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(bar).not.toHaveAttribute('data-dragging');
+    fail = false;
+    dragBar();
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('a pointer resize clamped to the same schedule does not cascade', () => {
+    const changed = jest.fn();
+    const update = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={[
+          { ...mockTasks[0], startDate: '2026-02-05', duration: 1 },
+          { ...mockTasks[1], startDate: '2026-02-02' },
+        ]}
+        autoSchedule="successors"
+        onTasksChange={changed}
+        onTaskUpdate={update}
+      />
+    );
+    pointer(
+      container.querySelector('[data-task-id="1"] .mantine-Gantt-resizeHandle')!,
+      'pointerdown',
+      200
+    );
+    pointer(document, 'pointermove', 100);
+    pointer(document, 'pointerup', 100);
+    expect(changed).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('adjustment keys are ignored while a pointer drags the slider', () => {
+    const changed = jest.fn();
+    render(<Gantt defaultTasks={[progressTask]} withProgressDrag onTasksChange={changed} />);
+    const slider = screen.getByRole('slider');
+    pointer(slider, 'pointerdown', 10);
+    pointer(slider, 'pointermove', 60);
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(changed).not.toHaveBeenCalled();
+    pointer(slider, 'pointerup', 60);
+    expect(changed).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it('a second pointer cannot cancel the slider drag', () => {
+    const changed = jest.fn();
+    render(<Gantt defaultTasks={[progressTask]} withProgressDrag onTasksChange={changed} />);
+    const slider = screen.getByRole('slider');
+    pointer(slider, 'pointerdown', 10);
+    pointer(slider, 'pointermove', 60);
+    pointer(slider, 'lostpointercapture', 60, 'touch', 2);
+    pointer(slider, 'pointercancel', 60, 'touch', 2);
+    pointer(slider, 'pointerup', 60);
+    expect(changed).toHaveBeenCalledTimes(1);
+    pointer(slider, 'pointerdown', 10);
+    pointer(slider, 'pointermove', 100);
+    pointer(slider, 'pointercancel', 100);
+    pointer(slider, 'pointerup', 100);
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops the progress preview when editing is turned off mid-drag', () => {
+    const chart = (readOnly: boolean) => (
+      <MantineProvider>
+        <Gantt tasks={[progressTask]} withProgressDrag readOnly={readOnly} />
+      </MantineProvider>
+    );
+    const { container, rerender } = renderPlain(chart(false));
+    const bar = () => container.querySelector('.mantine-Gantt-taskBarProgress');
+    pointer(screen.getByRole('slider'), 'pointerdown', 10);
+    pointer(screen.getByRole('slider'), 'pointermove', 60);
+    expect(bar()).not.toHaveStyle({ width: '25%' });
+    rerender(chart(true));
+    expect(bar()).toHaveStyle({ width: '25%' });
+  });
+
+  it('drops the panel width preview when the list collapses mid-drag', () => {
+    const chart = (collapsed: boolean) => (
+      <MantineProvider>
+        <Gantt tasks={mockTasks} resizableTaskList taskListCollapsed={collapsed} />
+      </MantineProvider>
+    );
+    const { rerender } = renderPlain(chart(false));
+    const handle = () => screen.getByRole('separator', { name: 'Resize task list' });
+    const initial = handle().getAttribute('aria-valuenow');
+    pointer(handle(), 'pointerdown', 100);
+    pointer(handle(), 'pointermove', 140);
+    expect(handle()).not.toHaveAttribute('aria-valuenow', initial);
+    rerender(chart(true));
+    rerender(chart(false));
+    expect(handle()).toHaveAttribute('aria-valuenow', initial);
+  });
+
+  it('rechecks canDeleteLink when the link is activated', () => {
+    let allowed = true;
+    const changed = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={mockTasks}
+        canDeleteLink={() => allowed}
+        onTasksChange={changed}
+        onLinkDelete={changed}
+      />
+    );
+    const link = container.querySelector('[data-hit]')!;
+    allowed = false;
+    fireEvent.keyDown(link, { key: 'Delete' });
+    fireEvent.click(link);
+    expect(changed).not.toHaveBeenCalled();
+    allowed = true;
+    fireEvent.click(link);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies several controller commands issued in one handler in order', () => {
+    const toggled = jest.fn();
+    let api: ReturnType<typeof useGantt>;
+    function Chart() {
+      api = useGantt();
+      return (
+        <Gantt
+          controller={api}
+          startDate={new Date(2026, 1, 1)}
+          tasks={[mockTasks[0], { ...mockTasks[1], parentId: '1' }, mockTasks[2]]}
+          onToggleExpand={toggled}
+        />
+      );
+    }
+    const { container } = render(<Chart />);
+    const child = () => container.querySelector('[data-task-id="2"]');
+    const body = container.querySelector('.mantine-Gantt-timelineBody') as HTMLElement;
+    act(() => {
+      api.collapseTask('1');
+      api.expandTask('1');
+      api.expandTask('1');
+    });
+    expect(child()).toBeInTheDocument();
+    expect(toggled.mock.calls).toEqual([
+      ['1', false],
+      ['1', true],
+    ]);
+
+    // The last scroll request wins, and lands on the row's position after the expansion.
+    act(() => api.scrollToTask('3'));
+    const target = [body.scrollLeft, body.scrollTop];
+    act(() => api.collapseTask('1'));
+    act(() => {
+      api.scrollToTask('2');
+      api.scrollToTask('3');
+    });
+    expect(child()).toBeInTheDocument();
+    expect([body.scrollLeft, body.scrollTop]).toEqual(target);
+
+    act(() => api.collapseTask('1'));
+    act(() => {
+      api.scrollToTask('2');
+      api.scrollToDate(new Date(2026, 1, 11));
+    });
+    expect(body.scrollLeft).toBe(9 * 40);
+  });
+
+  it('applies a lowered history limit to undo and redo', () => {
+    let history: ReturnType<typeof useGanttHistory<GanttTask>>;
+    function Demo({ limit }: { limit: number }) {
+      history = useGanttHistory(mockTasks, { limit });
+      return null;
+    }
+    const { rerender } = renderPlain(<Demo limit={3} />);
+    const edits = [1, 2, 3].map((n) => [{ ...mockTasks[0], duration: n }]);
+    edits.forEach((edit) => act(() => history.setTasks(edit)));
+    act(() => history.undo());
+    rerender(<Demo limit={1} />);
+    act(() => history.redo());
+    expect(history!.tasks).toBe(edits[2]);
+    act(() => history.undo());
+    expect(history!.tasks).toBe(edits[1]);
+    expect(history!.canUndo).toBe(false);
+    act(() => history.undo());
+    expect(history!.tasks).toBe(edits[1]);
+    rerender(<Demo limit={0} />);
+    act(() => history.redo());
+    expect(history!.tasks).toBe(edits[2]);
+    expect(history!.canUndo).toBe(false);
+  });
+
+  it.each(['true', 'plaintext-only', ''])(
+    'leaves undo to a contenteditable="%s" editor',
+    (contentEditable) => {
+      let history: ReturnType<typeof useGanttHistory<GanttTask>>;
+      function Demo() {
+        history = useGanttHistory(mockTasks);
+        return (
+          <div {...{ onKeyDown: history.onKeyDown }}>
+            <div
+              data-testid="editor"
+              ref={(el) => el?.setAttribute('contenteditable', contentEditable)}
+            />
+            <div data-testid="plain" contentEditable={false} />
+          </div>
+        );
+      }
+      renderPlain(<Demo />);
+      const edited = [mockTasks[0]];
+      act(() => history.setTasks(edited));
+      fireEvent.keyDown(screen.getByTestId('editor'), { key: 'z', ctrlKey: true });
+      expect(history!.tasks).toBe(edited);
+      fireEvent.keyDown(screen.getByTestId('plain'), { key: 'z', ctrlKey: true });
+      expect(history!.tasks).toBe(mockTasks);
+    }
+  );
+});
+
 it('shortens a partial month header while preserving its full date', () => {
   const { container } = render(
     <Gantt startDate={new Date(2026, 1, 22)} endDate={new Date(2026, 2, 31)} columnWidth={11} />
