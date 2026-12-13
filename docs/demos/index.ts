@@ -1,3 +1,5 @@
+export { editing } from './Gantt.demo.editing';
+export { controller } from './Gantt.demo.controller';
 export { usage } from './Gantt.demo.usage';
 export { modal } from './Gantt.demo.modal';
 export { grouping } from './Gantt.demo.grouping';

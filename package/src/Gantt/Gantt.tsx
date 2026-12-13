@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   Box,
   createVarsResolver,
-  factory,
+  genericFactory,
   getThemeColor,
   useMantineTheme,
   useProps,
@@ -12,18 +12,22 @@ import {
 } from '@mantine/core';
 import { useCallbackRef, useMergedRef, useUncontrolled } from '@mantine/hooks';
 import { DependencyLinks } from './DependencyLinks';
+import { DragControl } from './DragControl';
+import { GanttToolbar } from './GanttToolbar';
 import { defaultLabels } from './labels';
 import { TaskBar } from './TaskBar';
 import { defaultColumns, TaskList } from './TaskList';
 import { TimelineGrid } from './TimelineGrid';
 import { TimelineHeader } from './TimelineHeader';
 import type {
+  GanttChange,
   GanttColumn,
   GanttDependencyType,
   GanttFactory,
   GanttProps,
   GanttTask,
 } from './types';
+import { useGantt } from './use-gantt';
 import { useGanttDrag } from './use-gantt-drag';
 import {
   barAnchors,
@@ -86,7 +90,6 @@ const defaultProps: Partial<GanttProps> = {
   rowHeight: 44,
   showTitle: false,
   showTodayMarker: true,
-  viewMode: 'day',
   weekStart: 1,
   locale: 'en',
   highlightCriticalPath: false,
@@ -98,21 +101,28 @@ const defaultProps: Partial<GanttProps> = {
 };
 
 const varsResolver = createVarsResolver<GanttFactory>(
-  (theme, { columnWidth, rowHeight, taskListWidth, columns, criticalPathColor }) => ({
+  (
+    theme,
+    { columnWidth, rowHeight, taskListWidth, columns, criticalPathColor, resizableTaskList }
+  ) => ({
     root: {
       // Same ≥1px floor as effectiveColumnWidth: the day header cells and the day-line mask
       // size themselves from this variable.
       '--gantt-column-width': `${Math.max(columnWidth ?? 40, 1)}px`,
       '--gantt-row-height': `${rowHeight}px`,
       '--gantt-header-height': '50px',
-      '--gantt-task-list-width': `${resolveTaskListWidth(taskListWidth, columns)}px`,
+      '--gantt-task-list-width': `${resizableTaskList && taskListWidth !== undefined ? Math.max(100, taskListWidth) : resolveTaskListWidth(taskListWidth, columns)}px`,
       '--gantt-critical-color': getThemeColor(criticalPathColor, theme),
     },
   })
 );
 
-export const Gantt = factory<GanttFactory>((_props) => {
-  const props = useProps('Gantt', defaultProps, _props);
+export const Gantt = genericFactory<GanttFactory>((_props) => {
+  const props = useProps(
+    'Gantt',
+    defaultProps,
+    _props as GanttProps & { ref?: React.Ref<HTMLDivElement> }
+  );
   const theme = useMantineTheme();
   const {
     classNames,
@@ -142,7 +152,7 @@ export const Gantt = factory<GanttFactory>((_props) => {
     autoSchedule,
     startDate,
     endDate,
-    viewMode = 'day',
+    viewMode: viewModeProp,
     weekStart = 1,
     locale = 'en',
     labels: labelsProp,
@@ -153,7 +163,34 @@ export const Gantt = factory<GanttFactory>((_props) => {
     onToggleExpand,
     scrollTo,
     isNonWorkingDay,
-    selectedTaskId,
+    selectedTaskId: selectedIdProp,
+    onSelectedTaskIdChange,
+    controller: controllerProp,
+    withToolbar,
+    toolbarLabels,
+    onViewModeChange,
+    resizableColumns,
+    resizableTaskList,
+    onTaskListWidthChange,
+    onColumnResize,
+    withTaskDrag = true,
+    withTaskResize = true,
+    withProgressDrag = false,
+    progressStep = 1,
+    withLinkCreate = true,
+    withZoom = true,
+    withPan = true,
+    highlightHoveredRow = true,
+    highlightDependencies,
+    canMoveTask,
+    canResizeTask,
+    canChangeProgress,
+    canCreateLink,
+    canDeleteLink,
+    onBeforeTaskChange,
+    onProgressChange,
+    renderTaskBar,
+    renderTaskTooltip,
     markers,
     readOnly,
     workingDays,
@@ -163,15 +200,45 @@ export const Gantt = factory<GanttFactory>((_props) => {
     ...others
   } = props;
 
+  const localController = useGantt();
+  const controller = controllerProp ?? localController;
+  const [viewMode, setViewMode] = useUncontrolled<NonNullable<GanttProps['viewMode']>>({
+    value: viewModeProp,
+    finalValue: 'day',
+    onChange: onViewModeChange,
+  });
+  useLayoutEffect(() => controller.publish(viewMode, withZoom), [controller, viewMode, withZoom]);
+  const [panelWidth, setPanelWidth] = useState<number>();
+  const [panelPreview, setPanelPreview] = useState<number | null>(null);
+  useEffect(() => setPanelWidth(undefined), [taskListWidth]);
+  const listWidth = resizableTaskList
+    ? (panelPreview ??
+      panelWidth ??
+      Math.max(100, taskListWidth ?? resolveTaskListWidth(undefined, columns)))
+    : resolveTaskListWidth(taskListWidth, columns);
+  const [selectedTaskId, setSelectedId] = useUncontrolled<string | null>({
+    value: selectedIdProp,
+    finalValue: null,
+    onChange: onSelectedTaskIdChange,
+  });
+
   // Ctrl+wheel zoom; null = follow the prop. Reset whenever the prop itself changes.
   const [zoomWidth, setZoomWidth] = useState<number | null>(null);
-  useEffect(() => setZoomWidth(null), [columnWidth]);
+  const [fit, setFit] = useState<{ base: number; viewMode: typeof viewMode } | null>(null);
+  useEffect(() => {
+    setZoomWidth(null);
+    // A controlled parent can echo the width reported by fitToView.
+    setFit((prev) => (prev?.base === columnWidth ? prev : null));
+  }, [columnWidth]);
+  useEffect(() => setFit(null), [viewMode]);
   const baseColumnWidth = zoomWidth ?? columnWidth;
+  const scale = viewMode === 'month' ? 6 : viewMode === 'week' ? 2 : 1;
+  const fitting = fit?.viewMode === viewMode && fit.base === baseColumnWidth;
 
   const getStyles = useStyles<GanttFactory>({
     name: 'Gantt',
     classes,
-    props: { ...props, columnWidth: baseColumnWidth },
+    props: { ...props, viewMode, columnWidth: baseColumnWidth, taskListWidth: listWidth },
     className,
     style,
     classNames,
@@ -196,6 +263,9 @@ export const Gantt = factory<GanttFactory>((_props) => {
   // Week view: narrower columns to show more days
   // Month view: even narrower to show more time range
   const effectiveColumnWidth = useMemo(() => {
+    if (fitting) {
+      return baseColumnWidth / scale;
+    }
     switch (viewMode) {
       case 'month':
         return Math.max(baseColumnWidth / 6, 7); // Each day is 1/6th, min 7px
@@ -206,7 +276,15 @@ export const Gantt = factory<GanttFactory>((_props) => {
         // Clamp to ≥1 so columnWidth={0} can't produce division-by-zero (deltaX / width).
         return Math.max(baseColumnWidth, 1);
     }
-  }, [viewMode, baseColumnWidth]);
+  }, [viewMode, baseColumnWidth, fitting, scale]);
+
+  // At overview scales, group labels instead of squeezing one cell per day.
+  const headerMode =
+    fitting && effectiveColumnWidth < 5
+      ? 'month'
+      : fitting && viewMode === 'day' && effectiveColumnWidth < 20
+        ? 'week'
+        : viewMode;
 
   const labels = useMemo(() => ({ ...defaultLabels, ...labelsProp }), [labelsProp]);
 
@@ -222,7 +300,84 @@ export const Gantt = factory<GanttFactory>((_props) => {
     onChange: onTasksChange,
   });
   // useUncontrolled hands out a new setter every render; memoized children need stable callbacks.
-  const setTasks = useCallbackRef(setTasksUnstable);
+  const setTasks = useCallbackRef(
+    (next: GanttTask[], operation: Omit<GanttChange, 'updated' | 'previous'>) => {
+      // All built-in edits preserve input order and share unchanged task objects.
+      const updated: GanttTask[] = [];
+      const previous: GanttTask[] = [];
+      next.forEach((task, index) => {
+        const before = tasks[index];
+        if (
+          before !== task &&
+          (task.startDate !== before.startDate ||
+            task.duration !== before.duration ||
+            task.progress !== before.progress ||
+            task.dependencies !== before.dependencies)
+        ) {
+          previous.push(before);
+          updated.push(task);
+        }
+      });
+      if (!updated.length) {
+        return false;
+      }
+      if (readOnly) {
+        return false;
+      }
+      const direct = tasks.find((task) => task.id === operation.taskId);
+      if (!direct) {
+        return false;
+      }
+      if (
+        operation.type === 'move' &&
+        (direct.locked || !withTaskDrag || canMoveTask?.(direct) === false)
+      ) {
+        return false;
+      }
+      if (
+        operation.type === 'resize' &&
+        (direct.locked || !withTaskResize || canResizeTask?.(direct) === false)
+      ) {
+        return false;
+      }
+      if (
+        operation.type === 'progress' &&
+        (direct.locked || !withProgressDrag || canChangeProgress?.(direct) === false)
+      ) {
+        return false;
+      }
+      const change = { ...operation, previous, updated };
+      if (
+        onBeforeTaskChange &&
+        updated.some(
+          (nextTask, i) => onBeforeTaskChange({ task: previous[i], nextTask, change }) === false
+        )
+      ) {
+        return false;
+      }
+      setTasksUnstable(next, change);
+      return true;
+    }
+  );
+
+  const changeProgress = useCallbackRef(
+    (id: string, progress: number, source: GanttChange['source']) => {
+      const task = tasks.find((t) => t.id === id);
+      if (!task || task.progress === progress) {
+        return;
+      }
+      const updated = { ...task, progress };
+      if (
+        setTasks(
+          tasks.map((t) => (t === task ? updated : t)),
+          { type: 'progress', taskId: id, source }
+        )
+      ) {
+        onProgressChange?.(updated, progress);
+        onTaskUpdate?.(updated);
+      }
+    }
+  );
 
   // Collapse state (uncontrolled). When defaultExpandedIds is given, every parent
   // not listed starts collapsed; otherwise everything starts expanded.
@@ -238,21 +393,23 @@ export const Gantt = factory<GanttFactory>((_props) => {
     );
   });
 
+  // Latest requested set: controller calls made in one handler build on each other before
+  // React renders any of them.
+  const collapsedRef = useRef(collapsedIds);
+  const setExpanded = useCallbackRef((ids: string[], expanded: boolean) => {
+    const changed = ids.filter((id) => collapsedRef.current.has(id) === expanded);
+    if (!changed.length) {
+      return;
+    }
+    const next = new Set(collapsedRef.current);
+    changed.forEach((id) => (expanded ? next.delete(id) : next.add(id)));
+    collapsedRef.current = next;
+    setCollapsedIds(next);
+    changed.forEach((id) => onToggleExpand?.(id, expanded));
+  });
   const toggleExpand = useCallback(
-    (taskId: string) => {
-      // A currently collapsed row is about to become expanded.
-      onToggleExpand?.(taskId, collapsedIds.has(taskId));
-      setCollapsedIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(taskId)) {
-          next.delete(taskId);
-        } else {
-          next.add(taskId);
-        }
-        return next;
-      });
-    },
-    [onToggleExpand, collapsedIds]
+    (taskId: string) => setExpanded([taskId], collapsedRef.current.has(taskId)),
+    [setExpanded]
   );
 
   // Visible rows in render order; parents carry their computed envelope schedule.
@@ -262,6 +419,26 @@ export const Gantt = factory<GanttFactory>((_props) => {
     [tasks, collapsedIds, calendar]
   );
 
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const related = useMemo(() => {
+    if (!highlightDependencies || hoveredId === null) {
+      return null;
+    }
+    const ids = new Set([hoveredId]);
+    for (const task of tasks) {
+      for (const raw of task.dependencies ?? []) {
+        const { taskId } = normalizeDependency(raw);
+        if (taskId === hoveredId) {
+          ids.add(task.id);
+        }
+        if (task.id === hoveredId) {
+          ids.add(taskId);
+        }
+      }
+    }
+    return ids;
+  }, [tasks, hoveredId, highlightDependencies]);
+  const hover = highlightHoveredRow || highlightDependencies ? setHoveredId : undefined;
   // Critical path (CPM over dependencies) - only recomputed when tasks settle (drag commits),
   // not live during drag.
   const criticalIds = useMemo(
@@ -278,7 +455,8 @@ export const Gantt = factory<GanttFactory>((_props) => {
 
   // Task list collapse: the user's (or consumer's) choice wins; until there is one, follow
   // the container width so a phone starts on the timeline instead of a clipped list.
-  const [narrow, setNarrow] = useState(false);
+  const [rootWidth, setRootWidth] = useState(0);
+  const narrow = rootWidth > 0 && rootWidth < listWidth + MIN_TIMELINE_WIDTH;
   const [collapsedChoice, setCollapsedChoiceUnstable] = useUncontrolled<boolean | undefined>({
     value: taskListCollapsed,
     defaultValue: defaultTaskListCollapsed,
@@ -290,7 +468,6 @@ export const Gantt = factory<GanttFactory>((_props) => {
     () => setCollapsedChoice(!listCollapsed),
     [listCollapsed, setCollapsedChoice]
   );
-  const listWidth = resolveTaskListWidth(taskListWidth, columns);
 
   // Refs for scroll synchronization
   const timelineBodyRef = useRef<HTMLDivElement>(null);
@@ -304,6 +481,8 @@ export const Gantt = factory<GanttFactory>((_props) => {
   const drag = useGanttDrag({
     tasks,
     commitTasks: setTasks,
+    canLink: (from, to) =>
+      !readOnly && withLinkCreate && !from.locked && canCreateLink?.(from, to) !== false,
     columnWidth: effectiveColumnWidth,
     bodyRef: timelineBodyRef,
     contentRef: timelineContentRef,
@@ -320,8 +499,19 @@ export const Gantt = factory<GanttFactory>((_props) => {
   // loses the source id, mirroring how onLinkCreate adds it. Only the clicked type goes -
   // a pair may be tied by several dependencies of different types.
   const handleLinkDelete = useCallback(
-    (fromTaskId: string, toTaskId: string, type: GanttDependencyType) => {
-      setTasks(
+    (
+      fromTaskId: string,
+      toTaskId: string,
+      type: GanttDependencyType,
+      source: GanttChange['source']
+    ) => {
+      const from = tasks.find((task) => task.id === fromTaskId);
+      const to = tasks.find((task) => task.id === toTaskId);
+      // Rechecked here: the answer may have changed since the hit area was rendered.
+      if (!from || !to || canDeleteLink?.(from, to, type) === false) {
+        return;
+      }
+      const accepted = setTasks(
         tasks.map((task) =>
           task.id === toTaskId
             ? {
@@ -332,11 +522,14 @@ export const Gantt = factory<GanttFactory>((_props) => {
                 }),
               }
             : task
-        )
+        ),
+        { type: 'link-delete', source, taskId: toTaskId }
       );
-      onLinkDelete?.(fromTaskId, toTaskId, type);
+      if (accepted) {
+        onLinkDelete?.(fromTaskId, toTaskId, type);
+      }
     },
-    [tasks, setTasks, onLinkDelete]
+    [tasks, setTasks, onLinkDelete, canDeleteLink]
   );
 
   // Calculate timeline bounds
@@ -372,7 +565,8 @@ export const Gantt = factory<GanttFactory>((_props) => {
 
   // Calculate total timeline width, extended to at least fill the visible viewport so
   // there is no empty area to the right of the last column.
-  const fillDays = effectiveColumnWidth > 0 ? Math.ceil(viewport.width / effectiveColumnWidth) : 0;
+  const fillDays =
+    effectiveColumnWidth > 0 ? Math.ceil(viewport.width / effectiveColumnWidth - 1e-9) : 0;
   const totalDays = Math.max(bounds.end.diff(bounds.start, 'day') + 1, fillDays);
   // Memoized: the header and grid key their column generation on this object's identity.
   const displayEnd = useMemo(
@@ -384,7 +578,7 @@ export const Gantt = factory<GanttFactory>((_props) => {
   // Column virtualization for the per-day nodes (day header cells, non-working shading), which
   // only day view renders. Unmeasured (first render, jsdom): everything.
   const [firstDay, lastDay] =
-    viewMode === 'day' && viewport.width > 0
+    headerMode === 'day' && viewport.width > 0
       ? [
           Math.max(0, Math.floor((scrollLeft - DAY_OVERSCAN_PX) / effectiveColumnWidth)),
           Math.min(
@@ -448,9 +642,7 @@ export const Gantt = factory<GanttFactory>((_props) => {
     }
     setViewport({ width: node.clientWidth, height: node.clientHeight });
     // clientWidth is 0 before layout (and always in jsdom) - that is "unknown", not narrow.
-    const measureRoot = (width: number) =>
-      setNarrow(width > 0 && width < listWidth + MIN_TIMELINE_WIDTH);
-    measureRoot(root.clientWidth);
+    setRootWidth(root.clientWidth);
     if (typeof ResizeObserver === 'undefined') {
       return undefined;
     }
@@ -458,7 +650,7 @@ export const Gantt = factory<GanttFactory>((_props) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
         if (entry.target === root) {
-          measureRoot(width);
+          setRootWidth(width);
         } else {
           setViewport({ width, height });
         }
@@ -472,27 +664,37 @@ export const Gantt = factory<GanttFactory>((_props) => {
   // Ctrl+wheel zooms the day column width around the cursor. Native listener because React's
   // wheel handler is passive and cannot preventDefault the browser's page zoom.
   const zoomAnchorRef = useRef(0);
-  const zoomRef = useRef({ width: baseColumnWidth, onChange: onColumnWidthChange });
-  zoomRef.current = { width: baseColumnWidth, onChange: onColumnWidthChange };
+  const zoom = useCallbackRef((factor: number) => {
+    if (!withZoom) {
+      return;
+    }
+    // Stay on the fitted scale when it falls below the usual mode minimum.
+    const next = fitting
+      ? Math.min(
+          Math.max(200, baseColumnWidth),
+          Math.max(Math.min(scale, baseColumnWidth), baseColumnWidth * factor)
+        )
+      : Math.min(200, Math.max(8, Math.round(baseColumnWidth * factor)));
+    setFit(fitting ? { base: next, viewMode } : null);
+    setZoomWidth(next);
+    onColumnWidthChange?.(next);
+  });
   useEffect(() => {
     const body = timelineBodyRef.current;
     if (!body) {
       return undefined;
     }
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) {
+      if (!withZoom || !e.ctrlKey) {
         return;
       }
       e.preventDefault();
       zoomAnchorRef.current = e.clientX - body.getBoundingClientRect().left;
-      const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-      const next = Math.round(Math.min(200, Math.max(8, zoomRef.current.width * factor)));
-      setZoomWidth(next);
-      zoomRef.current.onChange?.(next);
+      zoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
     };
     body.addEventListener('wheel', onWheel, { passive: false });
     return () => body.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [withZoom, zoom]);
 
   // When the column width changes (zoom, viewMode) keep the date under the zoom anchor
   // (cursor for wheel zoom, left edge otherwise) at the same screen position.
@@ -520,7 +722,9 @@ export const Gantt = factory<GanttFactory>((_props) => {
       : typeof scrollTo === 'object' && scrollTo
         ? `task:${scrollTo.taskId}`
         : scrollTo;
-  useEffect(() => {
+  // Task to scroll to once its collapsed ancestors have expanded.
+  const pendingScroll = useRef<string | null>(null);
+  const scroll = (scrollTo: GanttProps['scrollTo']) => {
     const body = timelineBodyRef.current;
     if (!scrollTo || !body) {
       return;
@@ -538,6 +742,11 @@ export const Gantt = factory<GanttFactory>((_props) => {
       }
       date = dayjs(rows[rowIndex].startDate);
     }
+    // A newer request replaces the pending one. A task is kept pending, because the expansion
+    // about to render may move its row.
+    if (pendingScroll.current !== null) {
+      pendingScroll.current = rowIndex === -1 ? null : rows[rowIndex].task.id;
+    }
     // One column of context to the left of the target.
     body.scrollLeft = dateToPixel(date, bounds.start, effectiveColumnWidth) - effectiveColumnWidth;
     if (rowIndex >= 0) {
@@ -545,8 +754,119 @@ export const Gantt = factory<GanttFactory>((_props) => {
       // unmeasured state (0).
       body.scrollTop = Math.max(0, rowIndex * rowHeight - (body.clientHeight - rowHeight) / 2);
     }
-    // Intentionally only re-runs when the target changes, not on every layout/row change.
-  }, [scrollToKey]);
+    handleTimelineScroll();
+  };
+  useEffect(() => scroll(scrollTo), [scrollToKey]);
+
+  useLayoutEffect(() => {
+    if (pendingScroll.current !== null) {
+      scroll({ taskId: pendingScroll.current });
+      pendingScroll.current = null;
+    }
+  }, [rows]);
+
+  const parentIds = () =>
+    buildTaskTree(tasks, new Set())
+      .filter((row) => row.hasChildren)
+      .map((row) => row.task.id);
+  const searchCursor = useRef({ query: '', index: -1 });
+  React.useImperativeHandle(controller.ref, () => ({
+    setViewMode,
+    search: (value) => {
+      const query = value.trim().toLocaleLowerCase();
+      if (!query) {
+        setSelectedId(null);
+        return true;
+      }
+      const matches = tasks.filter((t) => t.label.toLocaleLowerCase().includes(query));
+      if (!matches.length) {
+        return false;
+      }
+      const index =
+        searchCursor.current.query === query
+          ? (searchCursor.current.index + 1) % matches.length
+          : 0;
+      searchCursor.current = { query, index };
+      const id = matches[index].id;
+      setSelectedId(id);
+      controller.scrollToTask(id);
+      return true;
+    },
+    toggleFullscreen: () => {
+      const root = rootRef.current;
+      if (!root) {
+        return;
+      }
+      const request =
+        document.fullscreenElement === root
+          ? document.exitFullscreen?.()
+          : root.requestFullscreen?.();
+      if (!request) {
+        setAnnouncement(labels.fullscreenUnavailable ?? 'Fullscreen unavailable');
+      }
+      request?.catch(() =>
+        setAnnouncement(labels.fullscreenUnavailable ?? 'Fullscreen unavailable')
+      );
+    },
+    scrollToToday: () => scroll('today'),
+    scrollToDate: (date) => scroll(date),
+    scrollToTask: (id) => {
+      if (rows.some((row) => row.task.id === id)) {
+        scroll({ taskId: id });
+        return;
+      }
+      const byId = new Map(tasks.map((t) => [t.id, t]));
+      if (!byId.has(id)) {
+        return;
+      }
+      const ancestors = new Set<string>();
+      let parent = byId.get(id)?.parentId;
+      while (parent && !ancestors.has(parent)) {
+        ancestors.add(parent);
+        parent = byId.get(parent)?.parentId;
+      }
+      pendingScroll.current = id;
+      setExpanded([...ancestors], true);
+    },
+    expandAll: () => setExpanded(parentIds(), true),
+    collapseAll: () => setExpanded(parentIds(), false),
+    expandTask: (id) => {
+      if (parentIds().includes(id)) {
+        setExpanded([id], true);
+      }
+    },
+    collapseTask: (id) => {
+      if (parentIds().includes(id)) {
+        setExpanded([id], false);
+      }
+    },
+    selectTask: (id) => {
+      if (tasks.some((t) => t.id === id)) {
+        setSelectedId(id);
+      }
+    },
+    clearSelection: () => setSelectedId(null),
+    zoomIn: () => zoom(1.1),
+    zoomOut: () => zoom(1 / 1.1),
+    fitToView: () => {
+      if (!withZoom) {
+        return;
+      }
+      const body = timelineBodyRef.current;
+      if (!body?.clientWidth) {
+        return;
+      }
+      const days = Math.max(1, calculatedBounds.end.diff(calculatedBounds.start, 'day') + 1);
+      const width = body.clientWidth / days;
+      const base = width * scale;
+      zoomAnchorRef.current = 0;
+      body.scrollLeft = 0;
+      handleTimelineScroll();
+      setFit({ base, viewMode });
+      setZoomWidth(base);
+      onColumnWidthChange?.(base);
+    },
+  }));
 
   // Stable so TaskBar's memo comparator can rely on reference equality. That comparator
   // only looks at what a bar draws, so the bar's own `task` can be stale (changed
@@ -702,188 +1022,250 @@ export const Gantt = factory<GanttFactory>((_props) => {
 
   return (
     <Box ref={mergedRootRef} {...getStyles('root')} {...others}>
-      {/* Left Pane - Task List */}
-      <TaskList
-        rows={visibleRows}
-        columns={columns}
-        locale={locale}
-        labels={labels}
-        getStyles={stableGetStyles}
-        bodyRef={taskListBodyRef}
-        onScroll={handleTaskListScroll}
-        collapsedIds={collapsedIds}
-        onToggleExpand={toggleExpand}
-        offsetTop={firstRow * rowHeight}
-        contentHeight={rows.length * rowHeight}
-        selectedTaskId={selectedTaskId}
-        collapsed={listCollapsed}
-        onToggleCollapsed={toggleListCollapsed}
-      />
+      {withToolbar && (
+        <GanttToolbar controller={controller} labels={toolbarLabels} {...getStyles('toolbar')} />
+      )}
+      <div {...getStyles('panes')}>
+        {/* Left Pane - Task List */}
+        <TaskList
+          rows={visibleRows}
+          listWidth={listWidth}
+          resizableColumns={resizableColumns}
+          onColumnResize={onColumnResize}
+          hoveredId={highlightHoveredRow ? hoveredId : null}
+          onHover={hover}
+          columns={columns}
+          locale={locale}
+          labels={labels}
+          getStyles={stableGetStyles}
+          bodyRef={taskListBodyRef}
+          onScroll={handleTaskListScroll}
+          collapsedIds={collapsedIds}
+          onToggleExpand={toggleExpand}
+          offsetTop={firstRow * rowHeight}
+          contentHeight={rows.length * rowHeight}
+          selectedTaskId={selectedTaskId}
+          collapsed={listCollapsed}
+          onToggleCollapsed={toggleListCollapsed}
+        />
 
-      {/* Right Pane - Timeline */}
-      <div {...getStyles('timeline')}>
-        <div {...getStyles('timelineHeader')} ref={timelineHeaderRef}>
-          <TimelineHeader
-            startDate={bounds.start}
-            endDate={displayEnd}
-            columnWidth={effectiveColumnWidth}
-            getStyles={stableGetStyles}
-            totalWidth={timelineWidth}
-            viewMode={viewMode}
-            weekStart={weekStart}
-            today={today.format('YYYY-MM-DD')}
-            locale={locale}
-            labels={labels}
-            isNonWorkingDay={isNonWorkingDay}
-            firstDay={firstDay}
-            lastDay={lastDay}
+        {resizableTaskList && !listCollapsed && (
+          <DragControl
+            {...getStyles('panelHandle')}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={labels.resizePanel}
+            value={listWidth}
+            min={100}
+            max={Math.max(listWidth, (rootWidth || 4096) - MIN_TIMELINE_WIDTH)}
+            step={10}
+            onPreview={setPanelPreview}
+            onChange={(width) => {
+              setPanelWidth(width);
+              onTaskListWidthChange?.(width);
+            }}
           />
-        </div>
-
-        <div
-          {...getStyles('timelineBody')}
-          ref={timelineBodyRef}
-          onScroll={handleTimelineScroll}
-          onPointerDown={handlePanStart}
-          onPointerMove={handlePanMove}
-        >
-          <div
-            {...getStyles('timelineContent', {
-              style: { width: timelineWidth, height: rows.length * rowHeight },
-            })}
-            ref={timelineContentRef}
-          >
-            <TimelineGrid
+        )}
+        {/* Right Pane - Timeline */}
+        <div {...getStyles('timeline')}>
+          <div {...getStyles('timelineHeader')} ref={timelineHeaderRef}>
+            <TimelineHeader
               startDate={bounds.start}
               endDate={displayEnd}
               columnWidth={effectiveColumnWidth}
-              rowCount={rows.length}
-              rowHeight={rowHeight}
               getStyles={stableGetStyles}
-              viewMode={viewMode}
+              totalWidth={timelineWidth}
+              viewMode={headerMode}
               weekStart={weekStart}
+              today={today.format('YYYY-MM-DD')}
+              locale={locale}
+              labels={labels}
               isNonWorkingDay={isNonWorkingDay}
               firstDay={firstDay}
               lastDay={lastDay}
             />
+          </div>
 
-            {/* Today line */}
-            {showTodayLine && (
-              <div {...getStyles('todayLine', { style: { left: todayPosition } })} />
-            )}
+          <div
+            {...getStyles('timelineBody')}
+            ref={timelineBodyRef}
+            onScroll={handleTimelineScroll}
+            onPointerDown={withPan ? handlePanStart : undefined}
+            onPointerMove={handlePanMove}
+          >
+            <div
+              {...getStyles('timelineContent', {
+                style: { width: timelineWidth, height: rows.length * rowHeight },
+              })}
+              ref={timelineContentRef}
+            >
+              <TimelineGrid
+                startDate={bounds.start}
+                endDate={displayEnd}
+                columnWidth={effectiveColumnWidth}
+                rowCount={rows.length}
+                rowHeight={rowHeight}
+                getStyles={stableGetStyles}
+                viewMode={headerMode}
+                weekStart={weekStart}
+                isNonWorkingDay={isNonWorkingDay}
+                firstDay={firstDay}
+                lastDay={lastDay}
+              />
 
-            {markers?.map((marker, index) => {
-              const date = dayjs(marker.date);
-              if (date.isBefore(bounds.start) || date.isAfter(displayEnd)) {
-                return null;
-              }
-              return (
-                <div
-                  // Markers have no id; date + color can repeat.
-                  key={index}
-                  {...getStyles('marker', {
-                    style: {
-                      left: dateToPixel(date, bounds.start, effectiveColumnWidth),
-                      ['--marker-color' as string]: getThemeColor(marker.color ?? 'orange', theme),
-                    },
-                  })}
-                >
-                  {marker.label != null && (
-                    <span {...getStyles('markerLabel')}>{marker.label}</span>
-                  )}
-                </div>
-              );
-            })}
+              {/* Today line */}
+              {showTodayLine && (
+                <div {...getStyles('todayLine', { style: { left: todayPosition } })} />
+              )}
 
-            {/* Task rows with bars */}
-            {visibleRows.map((row, i) => {
-              const index = firstRow + i;
-              const task = getEffectiveTask(row);
-              const isLocked = readOnly || task.locked;
-              return (
-                <div
-                  key={task.id}
-                  {...getStyles('timelineRow', { style: { top: index * rowHeight } })}
-                  data-first={index === Math.floor(scrollTop / rowHeight) || undefined}
-                  title={showTitle ? task.label : undefined}
-                >
-                  <TaskBar
-                    task={task}
-                    startDate={bounds.start}
-                    columnWidth={effectiveColumnWidth}
-                    getStyles={stableGetStyles}
-                    span={row.span}
-                    isNonWorkingDay={calendar}
-                    isSummary={row.hasChildren}
-                    isLocked={isLocked}
-                    isDragging={active?.taskId === task.id && active.type !== 'link'}
-                    isLinkTarget={active?.type === 'link' && active.dropTargetId === task.id}
-                    dragType={active?.taskId === task.id ? active.type : null}
-                    dragDeltaX={active?.taskId === task.id ? active.deltaX : 0}
-                    startDrag={drag.startDrag}
-                    didDrag={drag.didDrag}
-                    nudge={drag.nudge}
-                    locale={locale}
-                    labels={labels}
-                    ariaLabel={labels.taskBar(
-                      task,
-                      row.hasChildren
-                        ? 'summary'
-                        : task.type === 'milestone'
-                          ? 'milestone'
-                          : 'task',
-                      !row.hasChildren && !isLocked
+              {markers?.map((marker, index) => {
+                const date = dayjs(marker.date);
+                if (date.isBefore(bounds.start) || date.isAfter(displayEnd)) {
+                  return null;
+                }
+                return (
+                  <div
+                    // Markers have no id; date + color can repeat.
+                    key={index}
+                    {...getStyles('marker', {
+                      style: {
+                        left: dateToPixel(date, bounds.start, effectiveColumnWidth),
+                        ['--marker-color' as string]: getThemeColor(
+                          marker.color ?? 'orange',
+                          theme
+                        ),
+                      },
+                    })}
+                  >
+                    {marker.label != null && (
+                      <span {...getStyles('markerLabel')}>{marker.label}</span>
                     )}
-                    onTaskClick={handleTaskClick}
-                    isCritical={criticalIds.has(task.id)}
-                    isSelected={task.id === selectedTaskId}
-                    showTooltip={showTitle}
-                    showDragLabel={showDragLabel}
-                  />
+                  </div>
+                );
+              })}
 
-                  {showBaselines && task.baseline && (
-                    <div
-                      {...getStyles('baselineBar', {
-                        style: {
-                          left: dateToPixel(
-                            task.baseline.startDate,
-                            bounds.start,
-                            effectiveColumnWidth
-                          ),
-                          width: durationToPixels(
-                            getTaskSpan(task.baseline.startDate, task.baseline.duration, calendar),
-                            effectiveColumnWidth
-                          ),
-                        },
-                      })}
-                      data-task-id={task.id}
+              {/* Task rows with bars */}
+              {visibleRows.map((row, i) => {
+                const index = firstRow + i;
+                const task = getEffectiveTask(row);
+                const isLocked = readOnly || task.locked;
+                const editable = !isLocked && !row.hasChildren;
+                const movable = editable && withTaskDrag && canMoveTask?.(task) !== false;
+                const resizable =
+                  editable &&
+                  task.type !== 'milestone' &&
+                  withTaskResize &&
+                  canResizeTask?.(task) !== false;
+                return (
+                  <div
+                    key={task.id}
+                    {...getStyles('timelineRow', { style: { top: index * rowHeight } })}
+                    data-hovered={(highlightHoveredRow && hoveredId === task.id) || undefined}
+                    data-related={related?.has(task.id) || undefined}
+                    data-dimmed={(related && !related.has(task.id)) || undefined}
+                    onMouseEnter={() => hover?.(task.id)}
+                    onMouseLeave={() => hover?.(null)}
+                    data-first={index === Math.floor(scrollTop / rowHeight) || undefined}
+                    title={showTitle && !renderTaskTooltip ? task.label : undefined}
+                  >
+                    <TaskBar
+                      task={task}
+                      movable={movable}
+                      resizable={resizable}
+                      linkable={editable && withLinkCreate}
+                      progressStep={Math.min(100, Math.max(1, Math.round(progressStep) || 1))}
+                      changeProgress={
+                        editable &&
+                        withProgressDrag &&
+                        task.type !== 'milestone' &&
+                        canChangeProgress?.(task) !== false
+                          ? changeProgress
+                          : undefined
+                      }
+                      startDate={bounds.start}
+                      columnWidth={effectiveColumnWidth}
+                      getStyles={stableGetStyles}
+                      span={row.span}
+                      isNonWorkingDay={calendar}
+                      isSummary={row.hasChildren}
+                      isLocked={isLocked}
+                      isDragging={active?.taskId === task.id && active.type !== 'link'}
+                      isLinkTarget={active?.type === 'link' && active.dropTargetId === task.id}
+                      dragType={active?.taskId === task.id ? active.type : null}
+                      dragDeltaX={active?.taskId === task.id ? active.deltaX : 0}
+                      startDrag={drag.startDrag}
+                      didDrag={drag.didDrag}
+                      nudge={drag.nudge}
+                      locale={locale}
+                      labels={labels}
+                      ariaLabel={labels.taskBar(
+                        task,
+                        row.hasChildren
+                          ? 'summary'
+                          : task.type === 'milestone'
+                            ? 'milestone'
+                            : 'task',
+                        movable || resizable,
+                        { movable, resizable }
+                      )}
+                      onTaskClick={handleTaskClick}
+                      isCritical={criticalIds.has(task.id)}
+                      isSelected={task.id === selectedTaskId}
+                      renderTaskBar={renderTaskBar}
+                      renderTaskTooltip={renderTaskTooltip}
+                      showTooltip={showTitle}
+                      showDragLabel={showDragLabel}
                     />
-                  )}
-                </div>
-              );
-            })}
 
-            {/* Dependency arrows + live link line */}
-            <DependencyLinks
-              rows={rows}
-              startDate={bounds.start}
-              columnWidth={effectiveColumnWidth}
-              rowHeight={rowHeight}
-              getStyles={stableGetStyles}
-              activeDragId={active && active.type !== 'link' ? active.taskId : null}
-              activeDragType={active && active.type !== 'link' ? active.type : null}
-              dragDelta={active && active.type !== 'link' ? active.deltaX : 0}
-              linkPreview={linkPreview}
-              criticalIds={criticalIds}
-              firstRow={firstRow}
-              lastRow={lastRow}
-              labels={labels}
-              onLinkClick={readOnly || !withLinkDelete ? undefined : handleLinkDelete}
-            />
+                    {showBaselines && task.baseline && (
+                      <div
+                        {...getStyles('baselineBar', {
+                          style: {
+                            left: dateToPixel(
+                              task.baseline.startDate,
+                              bounds.start,
+                              effectiveColumnWidth
+                            ),
+                            width: durationToPixels(
+                              getTaskSpan(
+                                task.baseline.startDate,
+                                task.baseline.duration,
+                                calendar
+                              ),
+                              effectiveColumnWidth
+                            ),
+                          },
+                        })}
+                        data-task-id={task.id}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Dependency arrows + live link line */}
+              <DependencyLinks
+                rows={rows}
+                startDate={bounds.start}
+                columnWidth={effectiveColumnWidth}
+                rowHeight={rowHeight}
+                getStyles={stableGetStyles}
+                activeDragId={active && active.type !== 'link' ? active.taskId : null}
+                activeDragType={active && active.type !== 'link' ? active.type : null}
+                dragDelta={active && active.type !== 'link' ? active.deltaX : 0}
+                linkPreview={linkPreview}
+                criticalIds={criticalIds}
+                firstRow={firstRow}
+                lastRow={lastRow}
+                labels={labels}
+                highlightedId={highlightDependencies ? hoveredId : null}
+                canDeleteLink={canDeleteLink}
+                onLinkClick={readOnly || !withLinkDelete ? undefined : handleLinkDelete}
+              />
+            </div>
           </div>
         </div>
       </div>
-
       <VisuallyHidden aria-live="polite">{announcement}</VisuallyHidden>
     </Box>
   );

@@ -1,0 +1,11 @@
+.root {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--mantine-spacing-xs);
+}
+
+.search {
+  flex: 1 1 145px;
+  min-width: 0;
+}

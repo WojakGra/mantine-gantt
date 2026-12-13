@@ -653,6 +653,27 @@ describe('applyAutoSchedule', () => {
     ...over,
   });
 
+  it('limits scheduling to the edited branch including summary successors', () => {
+    const tasks = [
+      t('p'),
+      t('c', { parentId: 'p' }),
+      t('s', { dependencies: ['p'] }),
+      t('x'),
+      t('y', { dependencies: ['x'] }),
+    ];
+    const next = applyAutoSchedule(tasks, 'c', undefined, 'successors');
+    expect(next[2].startDate).toBe('2026-03-04');
+    expect(next[4]).toBe(tasks[4]);
+    expect(applyAutoSchedule(tasks, 'c', undefined, 'all')[4].startDate).toBe('2026-03-04');
+  });
+
+  it('processes long dependency chains without recursive calls', () => {
+    const tasks = Array.from({ length: 10000 }, (_, i) =>
+      t(String(i), { dependencies: i ? [String(i - 1)] : [] })
+    );
+    expect(getCriticalPath(tasks).size).toBe(tasks.length);
+  });
+
   it('pushes a successor that starts before its predecessor ends', () => {
     // a: Mar 2–3; b starts Mar 2 → cascaded to Mar 4 (day after a's end).
     const tasks = [t('a'), t('b', { dependencies: ['a'], startDate: '2026-03-02' })];
@@ -757,6 +778,27 @@ describe('applyAutoSchedule', () => {
       ];
       expect(applyAutoSchedule(tasks, 'x')).toBe(tasks);
     });
+
+    it.each(['all', 'successors'] as const)(
+      "a parent's ignored dependency doesn't cancel the link back to it (%s)",
+      (scope) => {
+        const tasks = [
+          t('x', { startDate: '2026-03-05', dependencies: ['p'] }),
+          t('c', { parentId: 'p', startDate: '2026-03-10' }), // Mar 10–11
+          t('p', { startDate: '2026-03-01', dependencies: ['x'] }),
+        ];
+        expect(applyAutoSchedule(tasks, 'c', undefined, scope)[0].startDate).toBe('2026-03-12');
+      }
+    );
+  });
+
+  it('schedules tasks with a cyclic parentId as the leaves they render as', () => {
+    const tasks = [
+      t('x'), // Mar 2–3
+      t('a', { parentId: 'b', dependencies: ['x'] }),
+      t('b', { parentId: 'a' }),
+    ];
+    expect(applyAutoSchedule(tasks, 'x')[1].startDate).toBe('2026-03-04');
   });
 });
 
