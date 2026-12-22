@@ -22,6 +22,7 @@ function Demo() {
   return (
     <Gantt
       defaultTasks={tasks}
+      withRowReorder
       // Omit to start with everything expanded. Listed ids stay open, the rest collapse.
       defaultExpandedIds={['design', 'build']}
       onToggleExpand={(id, expanded) => console.log(id, expanded)}
@@ -93,6 +94,7 @@ function Demo() {
   return (
     <Gantt
       defaultTasks={tasks}
+      withRowReorder
       defaultExpandedIds={['design', 'build']}
       onToggleExpand={() => {}}
     />

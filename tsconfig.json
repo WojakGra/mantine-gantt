@@ -1,5 +1,5 @@
 {
-  "include": ["package", "scripts", "@types"],
+  "include": ["package", "scripts", "e2e", "playwright.config.ts", "@types"],
   "compilerOptions": {
     "types": ["node", "jest", "@testing-library/jest-dom"],
     "target": "ES2015",

@@ -22,6 +22,7 @@ yarn
 
 - `package/`: the published library. All component source is in `package/src/Gantt/`.
 - `docs/`: the Next.js docs site.
+- `e2e/`: browser tests. The charts they open are in `e2e/app.tsx`.
 
 ## Development
 
@@ -31,6 +32,15 @@ yarn storybook  # Storybook on http://localhost:8271
 yarn jest       # unit and integration tests
 ```
 
+Drags, scrolling and touch are tested in real browsers, in Chromium, Firefox and WebKit (the engine
+of Safari). They are not part of `yarn test`:
+
+```bash
+yarn playwright install   # once, and after a Playwright update
+yarn e2e                  # all of them, about a minute
+yarn e2e touch --project=webkit
+```
+
 ## Before opening a pull request
 
 Run the same checks CI runs:
@@ -38,6 +48,7 @@ Run the same checks CI runs:
 ```bash
 yarn build
 yarn test   # syncpack + oxfmt + typecheck + oxlint/stylelint + jest
+yarn e2e    # browser tests
 ```
 
 If formatting fails, run `yarn format:write`. oxfmt also sorts imports, so don't reorder them by hand.

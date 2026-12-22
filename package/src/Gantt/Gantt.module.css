@@ -75,6 +75,7 @@
 }
 
 .taskListRow {
+  position: relative;
   display: grid;
   height: var(--gantt-row-height, 44px);
   border-bottom: 1px solid var(--mantine-color-default-border);
@@ -93,6 +94,74 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Room for the reorder handle: a margin, because the indent of nested rows is inline padding. */
+.taskListRow[data-reorderable] .taskListCell:first-child {
+  margin-left: 12px;
+}
+
+.taskListRow[data-dragging] {
+  opacity: 0.5;
+}
+
+.reorderHandle {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: none;
+  color: light-dark(var(--mantine-color-gray-6), var(--mantine-color-dark-2));
+  cursor: grab;
+  touch-action: none;
+}
+
+.reorderHandle:focus-visible {
+  outline: 2px solid var(--mantine-primary-color-filled);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .taskListRow:not(:hover) .reorderHandle:not(:focus-visible) {
+    opacity: 0;
+  }
+}
+
+.taskList[data-collapsed] .reorderHandle {
+  display: none;
+}
+
+.dropIndicator {
+  position: absolute;
+  left: calc(24px + var(--gantt-indent));
+  right: 0;
+  height: 2px;
+  background-color: var(--mantine-primary-color-filled);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.dropIndicator[data-side='before'] {
+  top: -1px;
+}
+
+.dropIndicator[data-side='after'] {
+  bottom: -1px;
+}
+
+.dropIndicator[data-side='inside'] {
+  left: 0;
+  inset-block: 0;
+  height: auto;
+  background: none;
+  outline: 2px solid var(--mantine-primary-color-filled);
+  outline-offset: -2px;
 }
 
 .taskListCell:last-of-type {
@@ -255,6 +324,18 @@
 
 .weekHeaderCell:last-child {
   border-right: none;
+}
+
+/* A day above its hours is wider than the screen: its name stays in view while scrolling. `clip`
+   instead of `hidden`, which would make the cell the scroller the name sticks to. */
+.weekHeaderCell[data-sticky] {
+  justify-content: flex-start;
+  overflow: clip;
+}
+
+.weekHeaderCell[data-sticky] > span {
+  position: sticky;
+  left: var(--mantine-spacing-xs);
 }
 
 /* Month view: the month row is the only row, so it fills the header. */
@@ -423,6 +504,11 @@
   left: calc(50% + (var(--gantt-row-height) - 16px) * 0.7 * 0.7071 + 4px);
 }
 
+.taskBar[data-milestone] .linkConnector[data-link-end='start'] {
+  left: auto;
+  right: calc(50% + (var(--gantt-row-height) - 16px) * 0.7 * 0.7071 + 4px);
+}
+
 .milestone {
   width: calc((var(--gantt-row-height) - 16px) * 0.7);
   height: calc((var(--gantt-row-height) - 16px) * 0.7);
@@ -430,7 +516,9 @@
   transform: rotate(45deg);
   border-radius: 2px;
   box-shadow: var(--mantine-shadow-xs);
-  pointer-events: none;
+  /* In the overviews the column, and so the bar around it, is narrower than the diamond: it keeps
+     its shape and stays the thing to grab. */
+  flex-shrink: 0;
 }
 
 .taskBar[data-milestone][data-critical] .milestone {
@@ -483,6 +571,54 @@
   pointer-events: none;
 }
 
+/* Free time after a bar; the links SVG (z-index 1) paints its arrows over it. */
+.slackBar {
+  position: absolute;
+  top: 50%;
+  height: 10px;
+  transform: translateY(-50%);
+  border-radius: 0 3px 3px 0;
+  /* Hatched, so it doesn't read as a dependency line. */
+  background: repeating-linear-gradient(
+    -45deg,
+    light-dark(var(--mantine-color-gray-5), var(--mantine-color-dark-3)) 0 2px,
+    light-dark(var(--mantine-color-gray-2), var(--mantine-color-dark-5)) 2px 6px
+  );
+  pointer-events: none;
+}
+
+/* Above the bars: an overdue bar covers the spot. */
+.deadline {
+  --deadline-color: light-dark(var(--mantine-color-gray-7), var(--mantine-color-dark-1));
+
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background-color: var(--deadline-color);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.deadline::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -4px;
+  border: 5px solid transparent;
+  border-top-color: var(--deadline-color);
+  border-bottom-width: 0;
+}
+
+.deadline[data-overdue] {
+  --deadline-color: light-dark(var(--mantine-color-red-7), var(--mantine-color-red-5));
+}
+
+.taskListRow[data-overdue] .taskListCell:not(:first-child) {
+  color: light-dark(var(--mantine-color-red-8), var(--mantine-color-red-4));
+}
+
 /* Bracket end caps hanging below a summary bar */
 .summaryBar {
   position: absolute;
@@ -510,7 +646,8 @@
   position: absolute;
   right: 0;
   top: 0;
-  width: 10px;
+  /* Leaves the middle of a short bar free, to move it by. */
+  width: min(10px, 30%);
   height: 100%;
   cursor: ew-resize;
   display: flex;
@@ -540,7 +677,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  width: 10px;
+  width: min(10px, 30%);
   height: 100%;
   cursor: ew-resize;
   display: flex;
@@ -587,13 +724,49 @@
   touch-action: manipulation;
 }
 
-.taskBar:hover .linkConnector {
+.linkConnector[data-link-end='start'] {
+  right: auto;
+  left: -18px;
+}
+
+/* Bridges the 4px gap to the bar, so the pointer keeps hovering the bar on the way over. */
+.linkConnector[data-link-end='start']::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+/* Arrowheads end here: until its bar is hovered, the hidden connector must not take the click
+   that deletes a link. */
+@media (hover: hover) {
+  .linkConnector[data-link-end='start'] {
+    pointer-events: none;
+  }
+
+  .taskBar:is(:hover, [data-linking]) .linkConnector[data-link-end='start'] {
+    pointer-events: auto;
+  }
+}
+
+.taskBar[data-linking] .linkConnector {
+  opacity: 0.5;
+}
+
+.taskBar:hover .linkConnector,
+.linkConnector[data-active] {
   opacity: 1;
 }
 
-.linkConnector:hover {
+.linkConnector[data-active] {
   transform: translateY(-50%) scale(1.2);
-  background-color: var(--mantine-primary-color-filled);
+}
+
+/* Not on touch: Chrome snaps a finger to nearby elements with a :hover style, so the connector
+   would take the touches meant for the resize handle next to it. */
+@media (hover: hover) {
+  .linkConnector:hover {
+    transform: translateY(-50%) scale(1.2);
+  }
 }
 
 .taskBar[data-selected] {
@@ -728,7 +901,12 @@
   cursor: pointer;
 }
 
-/* Hover is driven from the hit overlay (it sits on top), restyled onto its visible
+/* The visible line is painted over its hit overlay: let clicks through to it. */
+.dependencyLine[data-hit] + .dependencyLine {
+  pointer-events: none;
+}
+
+/* Hover is driven from the hit overlay, restyled onto its visible
    sibling via :hover on the group. */
 g:hover .dependencyLine:not([data-hit]) {
   stroke: light-dark(var(--mantine-color-gray-8), var(--mantine-color-gray-4));

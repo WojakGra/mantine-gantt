@@ -12,9 +12,12 @@ import {
   type StylesApiProps,
 } from '@mantine/core';
 import type { GanttController } from './use-gantt';
+import type { GanttHistoryControls } from './use-gantt-history';
 import classes from './GanttToolbar.module.css';
 
 const defaultLabels = {
+  undo: 'Undo',
+  redo: 'Redo',
   today: 'Today',
   fit: 'Fit to view',
   zoomIn: 'Zoom in',
@@ -33,6 +36,8 @@ export type GanttToolbarLabels = typeof defaultLabels;
 export interface GanttToolbarProps
   extends BoxProps, StylesApiProps<GanttToolbarFactory>, ElementProps<'div'> {
   controller: GanttController;
+  /** Show undo and redo buttons, e.g. the value returned by `useGanttHistory`. */
+  history?: GanttHistoryControls;
   labels?: Partial<GanttToolbarLabels>;
 }
 export type GanttToolbarFactory = Factory<{
@@ -45,6 +50,7 @@ export const GanttToolbar = factory<GanttToolbarFactory>((_props) => {
   const props = useProps('GanttToolbar', {}, _props);
   const {
     controller,
+    history,
     labels: overrides,
     className,
     classNames,
@@ -77,6 +83,30 @@ export const GanttToolbar = factory<GanttToolbarFactory>((_props) => {
   const [missing, setMissing] = useState(false);
   return (
     <Box ref={ref} {...getStyles('root')} {...others}>
+      {/* data-disabled, not disabled: undoing the last step must not drop focus out of the
+          chart, or the Ctrl+Y that follows would go nowhere. */}
+      {history && (
+        <Button.Group>
+          <Button
+            size="xs"
+            variant="default"
+            data-disabled={!history.canUndo || undefined}
+            aria-disabled={!history.canUndo}
+            onClick={() => history.canUndo && history.undo()}
+          >
+            {labels.undo}
+          </Button>
+          <Button
+            size="xs"
+            variant="default"
+            data-disabled={!history.canRedo || undefined}
+            aria-disabled={!history.canRedo}
+            onClick={() => history.canRedo && history.redo()}
+          >
+            {labels.redo}
+          </Button>
+        </Button.Group>
+      )}
       <Button size="xs" variant="light" onClick={controller.scrollToToday}>
         {labels.today}
       </Button>

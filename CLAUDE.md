@@ -15,6 +15,7 @@ Run from repo root unless noted.
 - `yarn build` - Rollup build of `package/src` → `package/dist` (ESM + CJS + CSS), then generate `.d.ts` (`scripts/generate-dts`) and process CSS (`scripts/prepare-css`).
 - `yarn test` - full CI gate: `syncpack` + `format:test` + `typecheck` + `lint` (oxlint + stylelint) + `jest`. Run this before claiming work is done.
 - `yarn jest` - Jest only. Single file: `yarn jest package/src/Gantt/utils.test.ts`. Single test: `yarn jest -t 'snapToGrid'`.
+- `yarn e2e` - Playwright tests of drags, scrolling and touch in Chromium, Firefox and WebKit (`e2e/`, charts in `e2e/app.tsx`). Not part of `yarn test`, but CI runs it as its own job; run it after changing an interaction or its CSS. One file, one browser: `yarn e2e touch --project=webkit`.
 - `yarn typecheck` - `tsc --noEmit` for the package, then the docs site's own typecheck.
 - `yarn oxlint` / `yarn stylelint` - lint TS/TSX and CSS separately.
 - `yarn format:write` - format with oxfmt (config from `oxc-config-mantine`). oxfmt also sorts imports; let it sort, don't hand-order imports.
@@ -33,6 +34,7 @@ All source is one component family under `package/src/Gantt/`. `package/src/inde
 - **Row virtualization.** `buildTaskTree` flattens the parent/child tree into visible rows; `visibleRowRange` slices them by the timeline's `scrollTop`, and both panes render only that slice (task list pads with `offsetTop`, timeline rows are absolutely positioned).
 - **Grid snapping.** All horizontal deltas pass through `snapToGrid` (in `utils.ts`) against `effectiveColumnWidth`, then convert to whole-day deltas.
 - **`viewMode` derives `effectiveColumnWidth`** from the `columnWidth` prop: `day` = full width, `week` = ÷2 (min 14px), `month` = ÷6 (min 7px). **Always use `effectiveColumnWidth`, not the raw `columnWidth` prop, for any pixel/date math** - children receive the effective value as their `columnWidth`.
+- **`durationUnit` (`day` | `hour`) is what one column and one unit of `duration`/`lag` mean.** Date functions in `utils.ts` take it as the last argument, defaulting to `'day'`: pass it on, and never hardcode `'day'` in column math. With `hour`, the view scales come from `VIEW_SCALE` in `Gantt.tsx` and the header picks its cells by scale.
 - **Stable bounds during drag.** Bounds come from `calculateTimelineBounds`; while a move/resize is active only the END may grow (by a 30-day buffer) so the axis never reflows under the cursor. A `useLayoutEffect` counter-scrolls when the origin shifts on drag end.
 - **Scroll sync.** Manual scroll-handler wiring keeps the task list (vertical), timeline body, and timeline header (horizontal) aligned.
 

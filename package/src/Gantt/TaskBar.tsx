@@ -2,7 +2,15 @@ import type { Dayjs } from 'dayjs';
 import React from 'react';
 import { getThemeColor, Tooltip, useMantineTheme, type GetStylesApi } from '@mantine/core';
 import { DragControl } from './DragControl';
-import type { GanttProps, GanttDragType, GanttFactory, GanttLabels, GanttTask } from './types';
+import type {
+  GanttProps,
+  GanttDragType,
+  GanttDurationUnit,
+  GanttFactory,
+  GanttLabels,
+  GanttLinkEnd,
+  GanttTask,
+} from './types';
 import {
   dateToPixel,
   dragEdges,
@@ -10,7 +18,7 @@ import {
   formatTaskDate as formatDate,
   getTaskEndDate,
   shiftTask,
-  snapToGrid,
+  snapDelta,
   type IsNonWorkingDay,
 } from './utils';
 
@@ -25,13 +33,22 @@ interface TaskBarProps extends Pick<GanttProps, 'renderTaskBar' | 'renderTaskToo
   columnWidth: number;
   getStyles: GetStylesApi<GanttFactory>;
   isDragging?: boolean;
-  /** True when this bar is the current link drop target (highlight it). */
-  isLinkTarget?: boolean;
+  /** True while a link is being created anywhere in the chart: every bar shows its ends. */
+  isLinking?: boolean;
+  /** End of this bar the link under the cursor would be tied to, null when it isn't the target. */
+  linkTargetEnd?: GanttLinkEnd | null;
   isSelected?: boolean;
   /** Calendar days the bar covers (`GanttTreeRow.span`); differs from `duration` with `workingDays`. */
   span: number;
   /** Working-day calendar; set only when the chart counts durations in working days. */
   isNonWorkingDay?: IsNonWorkingDay;
+  /** What one column stands for. */
+  unit: GanttDurationUnit;
+  /** Length of one step of an edit, in units. */
+  snap: number;
+  /** Deadline and slack in words, for the default tooltip. */
+  notes: string;
+  isOverdue?: boolean;
   /** True when this task is on the critical path. */
   isCritical?: boolean;
   /** True when this task has children and renders as a non-interactive summary bar. */
@@ -46,9 +63,16 @@ interface TaskBarProps extends Pick<GanttProps, 'renderTaskBar' | 'renderTaskToo
   dragType?: GanttDragType | null;
   /** Continuous, scroll-adjusted px delta for the active drag of THIS bar. */
   dragDeltaX?: number;
-  startDrag: (type: GanttDragType, taskId: string, event: React.PointerEvent) => void;
+  startDrag: (
+    type: GanttDragType,
+    taskId: string,
+    event: React.PointerEvent,
+    linkFrom?: GanttLinkEnd
+  ) => void;
+  startLink: (taskId: string, from: GanttLinkEnd) => void;
+  completeLink: (taskId: string, end: GanttLinkEnd) => void;
   didDrag: () => boolean;
-  nudge: (taskId: string, action: 'move' | 'resize', days: number) => void;
+  nudge: (taskId: string, action: 'move' | 'resize', direction: 1 | -1) => void;
   onTaskClick?: (task: GanttTask) => void;
   locale: string;
   labels: GanttLabels;
@@ -68,8 +92,13 @@ function TaskBarComponent({
   getStyles,
   span,
   isNonWorkingDay,
+  unit,
+  snap,
   isDragging,
-  isLinkTarget,
+  isLinking,
+  linkTargetEnd,
+  notes,
+  isOverdue,
   isCritical,
   isSummary,
   isLocked,
@@ -79,6 +108,8 @@ function TaskBarComponent({
   dragType,
   dragDeltaX = 0,
   startDrag,
+  startLink,
+  completeLink,
   didDrag,
   nudge,
   onTaskClick,
@@ -89,15 +120,23 @@ function TaskBarComponent({
   renderTaskTooltip,
 }: TaskBarProps) {
   const theme = useMantineTheme();
-  const formatTaskDate = (date: string | Dayjs) => formatDate(date, locale);
+  const formatTaskDate = (date: string | Dayjs) => formatDate(date, locale, unit);
+  const formatDuration = (count: number) =>
+    (unit === 'hour' && labels.hours ? labels.hours : labels.days)(count);
 
   const isMilestone = task.type === 'milestone';
   // Summary and locked bars take no edits: no drag, handles, connector or keyboard nudge.
   const [preview, setPreview] = React.useState<number | null>(null);
   const progress = preview ?? task.progress;
   // Milestones are zero-length markers rendered as a fixed-size diamond.
-  const baseLeft = dateToPixel(task.startDate, startDate, columnWidth);
-  const baseWidth = isMilestone ? columnWidth : durationToPixels(span, columnWidth);
+  // By the hour they are moments, so the column-wide box is centered on the time.
+  const baseLeft =
+    dateToPixel(task.startDate, startDate, columnWidth, unit) -
+    (isMilestone && unit === 'hour' ? columnWidth / 2 : 0);
+  // A summary of nothing but such a milestone still has to be seen.
+  const baseWidth = isMilestone
+    ? columnWidth
+    : durationToPixels(isSummary ? span || 1 : span, columnWidth);
 
   const barColor = task.color
     ? getThemeColor(task.color, theme)
@@ -109,7 +148,7 @@ function TaskBarComponent({
     { left: baseLeft, right: baseLeft + baseWidth },
     isMilestone && dragType !== 'move' ? null : dragType,
     dragDeltaX,
-    columnWidth
+    columnWidth * snap
   );
   const visualLeft = edges.left;
   const visualWidth = edges.right - edges.left;
@@ -117,17 +156,19 @@ function TaskBarComponent({
   // Live schedule readout while dragging, snapped the same way `commit` will snap.
   let dragLabel: string | null = null;
   if (showDragLabel && dragType && dragType !== 'link' && dragDeltaX !== 0) {
-    const days = Math.round(snapToGrid(dragDeltaX, columnWidth) / columnWidth);
-    const next = shiftTask(task, dragType, days, isNonWorkingDay);
-    const end = formatTaskDate(getTaskEndDate(next.startDate, next.duration, isNonWorkingDay));
+    const days = snapDelta(dragDeltaX, columnWidth, snap);
+    const next = shiftTask(task, dragType, days, isNonWorkingDay, unit, snap);
+    const end = formatTaskDate(
+      getTaskEndDate(next.startDate, next.duration, isNonWorkingDay, unit)
+    );
     if (dragType === 'move') {
       dragLabel = isMilestone
         ? formatTaskDate(next.startDate)
         : `${formatTaskDate(next.startDate)} → ${end}`;
     } else if (dragType === 'resize-end') {
-      dragLabel = `${end} (${labels.days(next.duration)})`;
+      dragLabel = `${end} (${formatDuration(next.duration)})`;
     } else {
-      dragLabel = `${formatTaskDate(next.startDate)} (${labels.days(next.duration)})`;
+      dragLabel = `${formatTaskDate(next.startDate)} (${formatDuration(next.duration)})`;
     }
   }
 
@@ -137,16 +178,17 @@ function TaskBarComponent({
     isMilestone,
     isSummary: !!isSummary,
     isCritical: !!isCritical,
+    isOverdue: !!isOverdue,
     isSelected: !!isSelected,
     isDragging: !!isDragging,
   };
   const tooltipLabel = renderTaskTooltip
     ? renderTaskTooltip(context)
     : isMilestone
-      ? `${task.label} - ${formatTaskDate(task.startDate)}`
+      ? `${task.label} - ${formatTaskDate(task.startDate)}${notes && `, ${notes}`}`
       : `${task.label} - ${formatTaskDate(task.startDate)} → ${formatTaskDate(
-          getTaskEndDate(task.startDate, task.duration, isNonWorkingDay)
-        )}${task.progress > 0 ? ` (${task.progress}%)` : ''}`;
+          getTaskEndDate(task.startDate, task.duration, isNonWorkingDay, unit)
+        )}${task.progress > 0 ? ` (${task.progress}%)` : ''}${notes && `, ${notes}`}`;
 
   const bar = (
     <div
@@ -157,8 +199,10 @@ function TaskBarComponent({
       tabIndex={0}
       data-task-id={task.id}
       data-dragging={isDragging || undefined}
-      data-link-target={isLinkTarget || undefined}
+      data-linking={isLinking || undefined}
+      data-link-target={linkTargetEnd || undefined}
       data-critical={isCritical || undefined}
+      data-overdue={isOverdue || undefined}
       data-summary={isSummary || undefined}
       data-locked={isLocked || undefined}
       data-milestone={isMilestone || undefined}
@@ -175,7 +219,18 @@ function TaskBarComponent({
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onTaskClick?.(task);
+          if (isLinking) {
+            completeLink(task.id, e.shiftKey ? 'end' : 'start');
+          } else {
+            onTaskClick?.(task);
+          }
+        } else if (
+          e.key.toLowerCase() === 'l' &&
+          linkable &&
+          !(e.ctrlKey || e.metaKey || e.altKey)
+        ) {
+          e.preventDefault();
+          startLink(task.id, e.shiftKey ? 'start' : 'end');
         } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           const resize = e.shiftKey && !isMilestone;
           if (resize ? !resizable : !movable) {
@@ -234,14 +289,18 @@ function TaskBarComponent({
         </div>
       )}
 
-      {/* Link connector (right side) */}
-      {linkable && (
-        <div
-          {...getStyles('linkConnector')}
-          aria-hidden="true"
-          onPointerDown={(e) => startDrag('link', task.id, e)}
-        />
-      )}
+      {/* Link connectors. Bars that can't start a link still show them as drop points. */}
+      {(linkable || isLinking) &&
+        (['end', 'start'] as const).map((end) => (
+          <div
+            key={end}
+            {...getStyles('linkConnector')}
+            data-link-end={end}
+            data-active={linkTargetEnd === end || undefined}
+            aria-hidden="true"
+            onPointerDown={linkable ? (e) => startDrag('link', task.id, e, end) : undefined}
+          />
+        ))}
     </div>
   );
 
@@ -249,7 +308,12 @@ function TaskBarComponent({
     (!renderTaskTooltip && (!showTooltip || isSummary)) || tooltipLabel == null ? (
       bar
     ) : (
-      <Tooltip label={tooltipLabel} withinPortal disabled={isDragging || preview !== null}>
+      <Tooltip
+        label={tooltipLabel}
+        withinPortal
+        // While linking, the tooltip would cover the drop points of the row above.
+        disabled={isDragging || isLinking || preview !== null}
+      >
         {bar}
       </Tooltip>
     );
@@ -304,8 +368,13 @@ function arePropsEqual(prevProps: TaskBarProps, nextProps: TaskBarProps): boolea
     prevProps.columnWidth === nextProps.columnWidth &&
     prevProps.span === nextProps.span &&
     prevProps.isNonWorkingDay === nextProps.isNonWorkingDay &&
+    prevProps.unit === nextProps.unit &&
+    prevProps.snap === nextProps.snap &&
     prevProps.isDragging === nextProps.isDragging &&
-    prevProps.isLinkTarget === nextProps.isLinkTarget &&
+    prevProps.isLinking === nextProps.isLinking &&
+    prevProps.linkTargetEnd === nextProps.linkTargetEnd &&
+    prevProps.notes === nextProps.notes &&
+    prevProps.isOverdue === nextProps.isOverdue &&
     prevProps.isCritical === nextProps.isCritical &&
     prevProps.isSelected === nextProps.isSelected &&
     prevProps.isSummary === nextProps.isSummary &&
@@ -315,6 +384,8 @@ function arePropsEqual(prevProps: TaskBarProps, nextProps: TaskBarProps): boolea
     prevProps.dragType === nextProps.dragType &&
     prevProps.dragDeltaX === nextProps.dragDeltaX &&
     prevProps.startDrag === nextProps.startDrag &&
+    prevProps.startLink === nextProps.startLink &&
+    prevProps.completeLink === nextProps.completeLink &&
     prevProps.didDrag === nextProps.didDrag &&
     prevProps.nudge === nextProps.nudge &&
     prevProps.onTaskClick === nextProps.onTaskClick &&

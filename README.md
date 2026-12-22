@@ -11,16 +11,40 @@ Live demos, the full props table and the Styles API reference live in the
 
 ## Features
 
-- Drag bars to reschedule, resize to change duration, nudge with the keyboard, zoom with Ctrl+wheel
-- Dependency arrows: drag to create, click to delete. FS, SS, FF and SF links with lag or lead
-- Auto-scheduling pushes successors later when a predecessor moves
-- Critical path highlighting, baselines, milestones and parent tasks with summary bars
+Everything below is in the one MIT-licensed package.
+
+**Editing**
+
+- Drag bars to reschedule, resize to change duration, drag a handle to set progress, or use the
+  keyboard
+- Dependency arrows: drag from either end of a bar to create FS, SS, FF and SF links, click to
+  delete, or use the keyboard. Lag and lead are supported
+- Reorder and nest tasks by dragging rows in the task list
+- Undo and redo with `useGanttHistory`: toolbar buttons and Ctrl/Cmd+Z
+- Read-only mode, per-task `locked`, switches and per-task permission callbacks for each kind of
+  edit, and `onBeforeTaskChange` to reject a change
+
+**Scheduling**
+
+- Auto-scheduling pushes successors later when a predecessor moves or a link is added
 - Working-days mode counts durations and lag in working days, skipping weekends and holidays
-- Day, week and month view modes, a today line and custom date markers
-- Custom columns in the task list; the list collapses on narrow containers
-- Read-only mode and per-task `locked`
+- Task deadlines with overdue highlighting, and slack: how far each task can slip
+- Hour scale with `durationUnit="hour"`: working hours, edits in steps of 15, 30 or 60 minutes
+- Critical path highlighting, baselines, milestones and parent tasks with summary bars
+
+**View and navigation**
+
+- Built-in toolbar: today, zoom, fit to view, view modes, expand and collapse, fullscreen, task search
+- `useGantt` controller for the same actions from your own UI
+- Day, week and month view modes, Ctrl+wheel and pinch zoom, a today line and custom date markers
+- Custom columns, a resizable task list and columns; the list collapses on narrow containers
 - Virtualized rows: only the visible slice of the task list is rendered
-- Mantine Styles API, theme colors and CSS variables; ARIA attributes on bars and rows; full TypeScript types
+
+**Customization**
+
+- Custom bar content and tooltips, typed with your own task fields
+- Mantine Styles API, theme colors and CSS variables
+- ARIA attributes on bars and controls, and every label can be translated
 
 ## Installation
 
@@ -92,6 +116,22 @@ const [tasks, setTasks] = useState(initialTasks);
 
 <Gantt tasks={tasks} onTasksChange={setTasks} />;
 ```
+
+## Toolbar and undo
+
+`useGanttHistory` keeps the task list and its history. Spread `ganttProps` to connect the data, the
+keyboard shortcuts and the toolbar buttons:
+
+```tsx
+import { Gantt, useGanttHistory } from 'mantine-gantt';
+
+function App() {
+  const history = useGanttHistory(tasks);
+  return <Gantt {...history.ganttProps} withToolbar withProgressDrag autoSchedule />;
+}
+```
+
+One edit is one undo step, including every task that `autoSchedule` moved with it.
 
 ## Styling
 

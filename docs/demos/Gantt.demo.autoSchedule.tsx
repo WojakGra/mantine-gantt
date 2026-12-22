@@ -42,8 +42,8 @@ const tasks: GanttTask[] = [
   },
 ];
 
-// With autoSchedule, moving or resizing a task pushes every finish-to-start
-// successor so it never starts before its predecessor ends.
+// With autoSchedule, moving, resizing or linking a task pushes every
+// successor later until its dependencies hold again.
 function Demo() {
   return <Gantt defaultTasks={tasks} autoSchedule showTitle />;
 }

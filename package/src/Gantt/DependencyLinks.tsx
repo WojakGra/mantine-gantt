@@ -4,12 +4,13 @@ import type { GetStylesApi } from '@mantine/core';
 import type {
   GanttDependencyType,
   GanttDragType,
+  GanttDurationUnit,
   GanttFactory,
   GanttLabels,
   GanttTask,
   GanttTreeRow,
 } from './types';
-import { barAnchors, dragEdges, getEffectiveTask, normalizeDependency } from './utils';
+import { barAnchors, dragEdges, getEffectiveTask, isScheduled, normalizeDependency } from './utils';
 
 // Horizontal stub before/after an elbow, and the default elbow rounding radius.
 const CORNER_OFFSET = 10;
@@ -21,6 +22,8 @@ interface DependencyLinksProps {
   highlightedId?: string | null;
   canDeleteLink?: (from: GanttTask, to: GanttTask, type: GanttDependencyType) => boolean;
   startDate: Dayjs;
+  unit: GanttDurationUnit;
+  snap: number;
   columnWidth: number;
   rowHeight: number;
   getStyles: GetStylesApi<GanttFactory>;
@@ -49,6 +52,8 @@ interface DependencyLinksProps {
 function DependencyLinksComponent({
   rows,
   startDate,
+  unit,
+  snap,
   columnWidth,
   rowHeight,
   getStyles,
@@ -72,6 +77,10 @@ function DependencyLinksComponent({
   const taskMap = useMemo(() => {
     const map = new Map<string, { task: GanttTask; index: number }>();
     rows.forEach((row, index) => {
+      // No bar to attach an arrow to.
+      if (!isScheduled(row)) {
+        return;
+      }
       // Anchors are geometry: measure the bar by its calendar span, not its duration.
       map.set(row.task.id, { task: { ...getEffectiveTask(row), duration: row.span }, index });
     });
@@ -93,24 +102,25 @@ function DependencyLinksComponent({
     // A dragged bar's anchors follow it exactly as the bar itself does.
     const anchors = (task: GanttTask) =>
       dragEdges(
-        barAnchors(task, startDate, columnWidth, rowHeight),
+        barAnchors(task, startDate, columnWidth, rowHeight, unit),
         activeDragId === task.id ? activeDragType : null,
         dragDelta,
-        columnWidth
+        columnWidth * snap
       );
 
     rows.forEach((toRow) => {
       const deps = toRow.task.dependencies;
-      if (!deps || deps.length === 0) {
+      const toData = taskMap.get(toRow.task.id);
+      if (!deps || deps.length === 0 || !toData) {
         return;
       }
-      const { task: toTask, index: toIndex } = taskMap.get(toRow.task.id)!;
+      const { task: toTask, index: toIndex } = toData;
 
       deps.forEach((dependency) => {
         const { taskId: fromId, type } = normalizeDependency(dependency);
         const fromData = taskMap.get(fromId);
         if (!fromData) {
-          // Unknown id, or endpoint hidden inside a collapsed subtree → no arrow.
+          // Unknown id, no usable date, or hidden inside a collapsed subtree → no arrow.
           return;
         }
 
@@ -166,6 +176,8 @@ function DependencyLinksComponent({
     rows,
     taskMap,
     startDate,
+    unit,
+    snap,
     columnWidth,
     rowHeight,
     activeDragId,

@@ -13,6 +13,10 @@ interface DragControlProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'o
   onChange: (value: number, source: 'pointer' | 'keyboard') => void;
 }
 
+// The menu of a finger resting on the handle would cancel the drag, and so would dragging selected
+// text. Chrome reports the latter on the text, not on the handle.
+const keepDrag = (e: Event) => e.preventDefault();
+
 /** Pointer capture keeps resize and progress gestures local to their handle. */
 export function DragControl({
   value,
@@ -29,6 +33,8 @@ export function DragControl({
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
   const cancel = useCallbackRef(() => {
     drag.current = null;
+    document.removeEventListener('contextmenu', keepDrag);
+    document.removeEventListener('dragstart', keepDrag);
     onPreview?.(null);
   });
   // A second finger on the handle must not cancel the drag of the first.
@@ -63,6 +69,8 @@ export function DragControl({
         e.currentTarget.setPointerCapture?.(e.pointerId);
         e.currentTarget.focus({ preventScroll: true });
         drag.current = { x: e.clientX, value, id: e.pointerId, next: value };
+        document.addEventListener('contextmenu', keepDrag);
+        document.addEventListener('dragstart', keepDrag);
       }}
       onPointerMove={(e) => {
         const active = drag.current;

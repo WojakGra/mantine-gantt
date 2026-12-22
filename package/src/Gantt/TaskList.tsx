@@ -3,26 +3,50 @@ import React from 'react';
 import type { GetStylesApi } from '@mantine/core';
 import { DragControl } from './DragControl';
 import { defaultLabels } from './labels';
-import type { GanttColumn, GanttFactory, GanttLabels, GanttTreeRow } from './types';
-import { formatTaskDate, getEffectiveTask } from './utils';
+import type {
+  GanttColumn,
+  GanttDurationUnit,
+  GanttFactory,
+  GanttLabels,
+  GanttTreeRow,
+} from './types';
+import type { RowReorderState } from './use-row-reorder';
+import { formatTaskDate, getEffectiveTask, isOverdue } from './utils';
 
-const getDefaultColumns = (labels: GanttLabels): GanttColumn[] => [
+const getDefaultColumns = (labels: GanttLabels, unit: GanttDurationUnit): GanttColumn[] => [
   { header: labels.taskName, render: (t) => t.label },
-  { header: labels.start, render: (t, locale) => formatTaskDate(t.startDate, locale), width: 90 },
+  {
+    header: labels.start,
+    render: (t, locale) => formatTaskDate(t.startDate, locale, unit),
+    width: unit === 'hour' ? 120 : 90,
+  },
   {
     header: labels.end,
-    // `span` is the calendar length of the bar, so this holds with `workingDays` too.
+    // `span` is the calendar length of the bar, so this holds with `workingDays` too. A day is
+    // named by itself, an hour by the time it is over.
     render: (t, locale, row) =>
-      formatTaskDate(dayjs(t.startDate).add(Math.max(0, row.span - 1), 'day'), locale),
-    width: 90,
+      formatTaskDate(
+        dayjs(t.startDate).add(unit === 'hour' ? row.span : Math.max(0, row.span - 1), unit),
+        locale,
+        unit
+      ),
+    width: unit === 'hour' ? 120 : 90,
   },
-  { header: labels.duration, render: (t) => labels.days(t.duration), width: 80 },
+  {
+    header: labels.duration,
+    render: (t) => (unit === 'hour' && labels.hours ? labels.hours : labels.days)(t.duration),
+    width: 80,
+  },
 ];
 
-/** English default set - what `Gantt` sizes the panel from (labels don't change widths). */
-export const defaultColumns = getDefaultColumns(defaultLabels);
+/** English default sets - what `Gantt` sizes the panel from (labels don't change widths). */
+export const defaultColumns = {
+  day: getDefaultColumns(defaultLabels, 'day'),
+  hour: getDefaultColumns(defaultLabels, 'hour'),
+};
 
 interface TaskListProps {
+  unit: GanttDurationUnit;
   /** Only the rows in the visible range - see `offsetTop` / `contentHeight`. */
   rows: GanttTreeRow[];
   hoveredId: string | null;
@@ -45,6 +69,10 @@ interface TaskListProps {
   labels: GanttLabels;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  /** Omitted = rows can't be reordered and get no handle. */
+  onReorderStart?: (taskId: string, event: React.PointerEvent) => void;
+  onReorderStep?: (taskId: string, key: string) => void;
+  reorderState: RowReorderState | null;
 }
 
 function TaskListComponent({
@@ -56,7 +84,8 @@ function TaskListComponent({
   onColumnResize,
   labels,
   rows,
-  columns = getDefaultColumns(labels),
+  unit,
+  columns = getDefaultColumns(labels, unit),
   getStyles,
   bodyRef,
   onScroll,
@@ -67,6 +96,9 @@ function TaskListComponent({
   selectedTaskId,
   collapsed,
   onToggleCollapsed,
+  onReorderStart,
+  onReorderStep,
+  reorderState,
 }: TaskListProps) {
   // Freeze sibling tracks while resizing so a flexible column to the left
   // cannot absorb the delta and keep the dragged boundary stationary.
@@ -151,6 +183,7 @@ function TaskListComponent({
           {rows.map((row) => {
             const task = getEffectiveTask(row);
             const collapsed = collapsedIds.has(row.task.id);
+            const drop = reorderState?.drop?.rowId === row.task.id ? reorderState.drop : null;
             return (
               <div
                 key={row.task.id}
@@ -159,6 +192,9 @@ function TaskListComponent({
                 onMouseEnter={() => onHover?.(task.id)}
                 onMouseLeave={() => onHover?.(null)}
                 data-selected={row.task.id === selectedTaskId || undefined}
+                data-overdue={isOverdue(row, unit) || undefined}
+                data-reorderable={!!onReorderStart || undefined}
+                data-dragging={reorderState?.taskId === row.task.id || undefined}
               >
                 {columns.map((col, i) => {
                   const content = col.render(task, locale, row);
@@ -204,6 +240,40 @@ function TaskListComponent({
                     </div>
                   );
                 })}
+                {/* Not divs: the last cell is styled through :last-of-type. */}
+                {onReorderStart && (
+                  <button
+                    type="button"
+                    {...getStyles('reorderHandle')}
+                    data-reorder-id={task.id}
+                    aria-label={labels.reorderTask?.(task.label)}
+                    onPointerDown={(e) => onReorderStart(task.id, e)}
+                    onKeyDown={(e) => {
+                      if (e.key.startsWith('Arrow')) {
+                        e.preventDefault();
+                        onReorderStep?.(task.id, e.key);
+                      }
+                    }}
+                  >
+                    <svg width="8" height="14" viewBox="0 0 8 14" aria-hidden="true">
+                      <path
+                        d="M2 2h.01M6 2h.01M2 7h.01M6 7h.01M2 12h.01M6 12h.01"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </button>
+                )}
+                {drop && (
+                  <span
+                    {...getStyles('dropIndicator', {
+                      style: { ['--gantt-indent' as string]: `${drop.depth * 16}px` },
+                    })}
+                    data-side={drop.side}
+                    aria-hidden="true"
+                  />
+                )}
               </div>
             );
           })}

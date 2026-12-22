@@ -20,6 +20,9 @@ export interface GanttColumn<T extends GanttTask = GanttTask> {
  */
 export type GanttDependencyType = 'FS' | 'SS' | 'FF' | 'SF';
 
+/** What a column, and one unit of `duration`, `lag` and slack stand for */
+export type GanttDurationUnit = 'day' | 'hour';
+
 /** A dependency on another task, with an optional type and lag */
 export interface GanttDependency {
   /** Id of the predecessor task */
@@ -28,14 +31,17 @@ export interface GanttDependency {
   type?: GanttDependencyType;
   /**
    * Gap in whole days, negative for a lead (overlap). Counts working days when the chart
-   * has `workingDays` on. Default `0`.
+   * has `workingDays` on, and hours with `durationUnit="hour"`. Default `0`.
    */
   lag?: number;
 }
 
 /** A vertical line marking a date on the timeline (deadline, release, sprint end) */
 export interface GanttMarker {
-  /** Date in ISO format (YYYY-MM-DD); markers outside the timeline are not rendered */
+  /**
+   * Date in ISO format (YYYY-MM-DD, or YYYY-MM-DDTHH:mm with `durationUnit="hour"`); markers
+   * outside the timeline are not rendered
+   */
   date: string;
   /** Label shown at the top of the line */
   label?: ReactNode;
@@ -49,9 +55,17 @@ export interface GanttTask {
   id: string;
   /** Display name of the task */
   label: string;
-  /** Start date in ISO format (YYYY-MM-DD) */
+  /**
+   * Start date in ISO format (YYYY-MM-DD). With an empty or invalid date (or a year below
+   * 1000, as sent by a date input while the year is being typed) the task keeps its row in the
+   * list but draws no bar. With `durationUnit="hour"` it takes a time: local YYYY-MM-DDTHH:mm,
+   * without an offset. That is also the format edits write.
+   */
   startDate: string;
-  /** Duration in days - working days when the chart has `workingDays` on */
+  /**
+   * Duration in days, or hours (`1.5` = 90 minutes) with `durationUnit="hour"` - only the working ones when the
+   * chart has `workingDays` on
+   */
   duration: number;
   /** Progress percentage (0-100) */
   progress: number;
@@ -75,11 +89,17 @@ export interface GanttTask {
    * still be a link target, and `autoSchedule` still shifts it to keep successors valid.
    */
   locked?: boolean;
+  /**
+   * Last acceptable day in ISO format (YYYY-MM-DD), marked on the row. A task (or a parent, by its
+   * children) that ends later is overdue. It is only shown: nothing is moved to meet it. With
+   * `durationUnit="hour"` it can have a time; without one it is the end of that day.
+   */
+  deadline?: string;
   /** Planned (baseline) schedule to compare against the actual bar */
   baseline?: {
     /** Baseline start date in ISO format (YYYY-MM-DD) */
     startDate: string;
-    /** Baseline duration in days */
+    /** Baseline duration in the same unit as the task's */
     duration: number;
   };
 }
@@ -90,6 +110,11 @@ export interface GanttLabels<T extends GanttTask = GanttTask> {
   resizePanel?: string;
   resizeColumn?: (index: number) => string;
   progressSlider?: (label: string) => string;
+  /** `aria-label` of a row's reorder handle */
+  reorderTask?: (label: string) => string;
+  /** Screen-reader announcements after a reorder; `parentLabel` is null at the root level */
+  taskReordered?: (label: string, parentLabel: string | null) => string;
+  reorderRefused?: string;
   /** Default column headers */
   taskName: string;
   start: string;
@@ -97,6 +122,8 @@ export interface GanttLabels<T extends GanttTask = GanttTask> {
   duration: string;
   /** Short duration: the default Duration column and the drag readout */
   days: (count: number) => string;
+  /** The same with `durationUnit="hour"` */
+  hours?: (count: number) => string;
   /** Week header cell */
   week: (weekNumber: number) => string;
   /** `aria-label` of the task list toggle */
@@ -110,12 +137,26 @@ export interface GanttLabels<T extends GanttTask = GanttTask> {
     task: T,
     kind: 'task' | 'milestone' | 'summary',
     editable: boolean,
-    permissions?: { movable: boolean; resizable: boolean }
+    permissions?: { movable: boolean; resizable: boolean; linkable?: boolean },
+    /** The unit of `task.duration` */
+    unit?: GanttDurationUnit
   ) => string;
+  /**
+   * Added to a bar's `aria-label` and default tooltip when the task has a `deadline` (`date` is
+   * already formatted), and when the chart has `showSlack`
+   */
+  deadline?: (date: string, overdue: boolean) => string;
+  slack?: (count: number, unit?: GanttDurationUnit) => string;
   /** Screen-reader announcement after a move or resize */
-  taskUpdated: (task: T) => string;
+  taskUpdated: (task: T, unit?: GanttDurationUnit) => string;
   /** Screen-reader announcement when a link is refused because it would close a cycle */
   linkCycle: string;
+  /** Screen-reader announcement when a link is refused for any other reason */
+  linkRefused?: string;
+  /** Screen-reader announcements of linking with the keyboard; `end` is where the link leaves */
+  linkStarted?: (label: string, end: 'start' | 'end') => string;
+  linkCancelled?: string;
+  linkCreated?: (fromLabel: string, toLabel: string, type: GanttDependencyType) => string;
   /**
    * `aria-label` of a dependency line; activating the line deletes the link. Include `type`:
    * one pair of tasks can be tied by several links that differ only by it.
@@ -129,11 +170,14 @@ export interface GanttTreeRow<T extends GanttTask = GanttTask> {
   /** Nesting level, 0 for roots */
   depth: number;
   hasChildren: boolean;
-  /** Effective start (YYYY-MM-DD): own for leaves, subtree envelope for parents */
+  /**
+   * Effective start (YYYY-MM-DD): own for leaves, subtree envelope for parents; an empty
+   * string for a parent whose children have no valid dates
+   */
   startDate: string;
-  /** Effective duration in days: own for leaves, envelope length for parents */
+  /** Effective duration in the chart's `durationUnit`: own for leaves, envelope length for parents */
   duration: number;
-  /** Calendar days the bar covers; differs from `duration` only with `workingDays` */
+  /** Calendar days (or hours) the bar covers; differs from `duration` only with `workingDays` */
   span: number;
   /** Effective progress: own for leaves, duration-weighted child average for parents */
   progress: number;
@@ -154,6 +198,8 @@ export type GanttStylesNames =
   | 'taskListCell'
   | 'taskListToggle'
   | 'expandChevron'
+  | 'reorderHandle'
+  | 'dropIndicator'
   | 'timeline'
   | 'timelineHeader'
   | 'timelineHeaderInner'
@@ -176,6 +222,8 @@ export type GanttStylesNames =
   | 'taskBarProgress'
   | 'milestone'
   | 'baselineBar'
+  | 'slackBar'
+  | 'deadline'
   | 'summaryBar'
   | 'resizeHandle'
   | 'resizeHandleLeft'
@@ -200,17 +248,22 @@ export interface GanttTaskRenderContext<T extends GanttTask = GanttTask> {
   span: number;
   isSelected: boolean;
   isCritical: boolean;
+  /** The task ends after its `deadline`. */
+  isOverdue: boolean;
   isDragging: boolean;
   isSummary: boolean;
   isMilestone: boolean;
 }
 
 export interface GanttChange<T extends GanttTask = GanttTask> {
-  type: 'move' | 'resize' | 'progress' | 'link-create' | 'link-delete';
+  type: 'move' | 'resize' | 'progress' | 'link-create' | 'link-delete' | 'reorder';
   source: 'pointer' | 'keyboard';
   /** Directly edited task (the target for a link). */
   taskId: string;
-  /** Changed tasks in input order, including automatic changes. */
+  /**
+   * Changed tasks in list order, including automatic changes. A `'reorder'` always includes the
+   * moved task, even when only its place in the list is new.
+   */
   updated: T[];
   /** Corresponding tasks before the operation. */
   previous: T[];
@@ -219,6 +272,11 @@ export interface GanttChange<T extends GanttTask = GanttTask> {
 export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   /** Show the built-in navigation and search toolbar. */
   withToolbar?: boolean;
+  /**
+   * Add undo and redo buttons to the built-in toolbar. Part of `ganttProps` from
+   * `useGanttHistory`; with your own store, pass the four fields yourself. Hidden in `readOnly`.
+   */
+  history?: import('./use-gantt-history').GanttHistoryControls;
   /** Translations for toolbar buttons and search. */
   toolbarLabels?: Partial<import('./GanttToolbar').GanttToolbarLabels>;
   /** Called when the toolbar changes the controlled view mode. */
@@ -243,6 +301,18 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   withProgressDrag?: boolean;
   /** Progress step in percentage points. Default 1. */
   progressStep?: number;
+  /**
+   * Allow changing the order and the parent of tasks in the task list, by dragging a row's handle
+   * or with the arrow keys on it. Reported through `onTasksChange` with change type `'reorder'`:
+   * the order of the list and `parentId` change, dates do not (except what `autoSchedule` pushes
+   * when the parent changes). Works for `locked` tasks too. Default false.
+   */
+  withRowReorder?: boolean;
+  /**
+   * Check a place in the task list before a reorder; `parent` is null at the root level. Places
+   * that would close a dependency cycle, and milestones as parents, are always refused.
+   */
+  canReorderTask?: (task: T, parent: T | null) => boolean;
   /** Allow creating dependency links. Default true. */
   withLinkCreate?: boolean;
   /** Enable zoom and fit controls. Default true. */
@@ -256,7 +326,7 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   /** Permission for progress edits. */
   canChangeProgress?: (task: T) => boolean;
   /** Check a link before creation. */
-  canCreateLink?: (from: T, to: T) => boolean;
+  canCreateLink?: (from: T, to: T, type: GanttDependencyType) => boolean;
   /** Check a link before deletion. */
   canDeleteLink?: (from: T, to: T, type: GanttDependencyType) => boolean;
   /** Return false for any affected task to reject the whole operation synchronously. */
@@ -302,8 +372,8 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   /** Callback when a task is clicked */
   onTaskClick?: (task: T) => void;
 
-  /** Callback when a dependency link is created (fromTaskId, toTaskId) */
-  onLinkCreate?: (fromTaskId: string, toTaskId: string) => void;
+  /** Callback when a dependency link is created (fromTaskId, toTaskId, type) */
+  onLinkCreate?: (fromTaskId: string, toTaskId: string, type: GanttDependencyType) => void;
 
   /** Callback when a dependency link is deleted by clicking it (fromTaskId, toTaskId, type) */
   onLinkDelete?: (fromTaskId: string, toTaskId: string, type: GanttDependencyType) => void;
@@ -316,8 +386,8 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   withLinkDelete?: boolean;
 
   /**
-   * Automatically push dependent tasks later when a task is moved or resized, so their
-   * dependencies (any type, with lag) hold again. Tasks are never pulled earlier. Only leaf
+   * Automatically push dependent tasks later when a task is moved, resized or linked, or gets
+   * another parent, so their dependencies (any type, with lag) hold again. Tasks are never pulled earlier. Only leaf
    * tasks move: a dependency on a parent uses the span of its children, while a parent's own
    * dependencies (and a child's dependency on its own parent) are ignored.
    * `true` or `'all'` checks the entire schedule. `'successors'` checks the edited task
@@ -327,7 +397,22 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   autoSchedule?: boolean | 'successors' | 'all';
 
   /**
-   * Width of each day column in pixels
+   * What a column stands for, and the unit of `duration`, `baseline.duration`, `lag` and slack.
+   * With `'hour'` dates carry a time (`2026-02-02T08:00`, local), edits snap to `snapMinutes` and
+   * `isNonWorkingDay` is asked about every quarter of an hour, so it can describe working hours.
+   * <br>Default: `'day'`
+   */
+  durationUnit?: GanttDurationUnit;
+
+  /**
+   * Step of moves and resizes with `durationUnit="hour"`, by pointer and keyboard. Below 60,
+   * durations can be fractions of an hour: 15 minutes are `0.25`.
+   * <br>Default: `60`
+   */
+  snapMinutes?: 15 | 30 | 60;
+
+  /**
+   * Width of each day (or hour) column in pixels
    * <br>Default: `40`
    */
   columnWidth?: number;
@@ -378,7 +463,8 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   endDate?: Date;
 
   /**
-   * View mode: 'day' | 'week' | 'month', default 'day'
+   * View mode: 'day' | 'week' | 'month', default 'day'. With `durationUnit="hour"` the day view
+   * has a column per hour, the week and month views show days.
    */
   viewMode?: 'day' | 'week' | 'month';
 
@@ -431,6 +517,13 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
    */
   showBaselines?: boolean;
 
+  /**
+   * Draw how far each task can slip at its current dates before it delays the end of the project
+   * or breaks a `deadline`
+   * <br>Default: `false`
+   */
+  showSlack?: boolean;
+
   /** Ids of parents expanded initially; when omitted, all parents start expanded */
   defaultExpandedIds?: string[];
 
@@ -445,7 +538,8 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   scrollTo?: 'today' | Date | { taskId: string };
 
   /**
-   * Marks non-working days (shaded columns in the grid/header)
+   * Marks non-working days (shaded columns in the grid/header). With `durationUnit="hour"` it gets
+   * the start of every quarter of an hour, so work can start or stop at 16:30.
    * <br>Default: `Saturday and Sunday`
    */
   isNonWorkingDay?: (date: Date) => boolean;
@@ -453,7 +547,8 @@ export interface GanttBaseProps<T extends GanttTask = GanttTask> {
   /**
    * Count `duration`, `baseline.duration` and dependency `lag` in working days, as defined
    * by `isNonWorkingDay`: a 5-day task started on Friday ends the next Thursday, moved
-   * tasks snap off non-working days, and `autoSchedule` skips them.
+   * tasks snap off non-working days, and `autoSchedule` skips them. With `durationUnit="hour"`
+   * the same goes for hours.
    * <br>Default: `false`
    */
   workingDays?: boolean;
@@ -499,6 +594,9 @@ export interface GanttProps<T extends GanttTask = GanttTask>
     StylesApiProps<GanttFactory>,
     ElementProps<'div', 'onChange'>,
     GanttBaseProps<T> {}
+
+/** The end of a bar a link is tied to */
+export type GanttLinkEnd = 'start' | 'end';
 
 /** Kind of drag interaction driven by useGanttDrag */
 export type GanttDragType = 'move' | 'resize-end' | 'resize-start' | 'link';

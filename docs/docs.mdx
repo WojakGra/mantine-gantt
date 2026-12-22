@@ -36,7 +36,7 @@ predecessors, successors and connecting arrows.
 Use `withTaskDrag`, `withTaskResize`, `withLinkCreate`, `withLinkDelete`, `withZoom` and
 `withPan` to turn off individual interactions. Pan controls mouse gestures and leaves native
 scrolling available. `readOnly` disables task and link changes. Restrict individual tasks with
-`canMoveTask`, `canResizeTask`, `canChangeProgress`, `canCreateLink(from, to)` and
+`canMoveTask`, `canResizeTask`, `canChangeProgress`, `canCreateLink(from, to, type)` and
 `canDeleteLink(from, to, type)`. These permissions govern direct edits.
 
 To validate automatic shifts too, use `onBeforeTaskChange({ task, nextTask, change })`.
@@ -50,14 +50,17 @@ to inspect the proposed batch.
 step. Use `history.undo()`, `history.redo()`, `history.canUndo`, `history.canRedo` and
 `history.reset(newTasks)`. Pass `{...history.ganttProps}` to wire up controlled data and keyboard
 shortcuts, or pass `tasks={history.tasks}`, `onTasksChange={history.setTasks}` and
-`onKeyDown={history.onKeyDown}` individually. With focus inside the chart, Ctrl/Cmd+Z undoes
+`onKeyDown={history.onKeyDown}` individually. With `withToolbar`, `ganttProps` also adds Undo and
+Redo buttons, which `readOnly` hides. With your own store, pass
+`history={{ undo, redo, canUndo, canRedo }}` to get them. With focus inside the chart, Ctrl/Cmd+Z undoes
 and Ctrl/Cmd+Shift+Z or Ctrl+Y redoes. Text inputs keep their native shortcuts.
 
 ### Toolbar
 
 Use `withToolbar` or render `<GanttToolbar controller={controller} />` next to a chart that uses
 the same `useGantt()` controller. Type part of a task name and press Enter to select and reveal
-the next match. An empty search clears selection. The toolbar also supports Today, zoom, fit,
+the next match. An empty search clears selection. Pass `history` to the standalone toolbar for
+undo and redo buttons. The toolbar also supports Today, zoom, fit,
 day/week/month modes, expanding and collapsing all groups and browser fullscreen.
 For controlled views, pair `viewMode` with `onViewModeChange`. Translate controls with
 `toolbarLabels` or the standalone toolbar's `labels` prop.
@@ -104,13 +107,29 @@ dates you give a parent are only a placeholder. Nesting goes as deep as you need
 collapsible via the chevron - `defaultExpandedIds` picks which parents start open (omit it and
 everything is open), and `onToggleExpand` reports each toggle.
 
+### Reordering rows
+
+`withRowReorder` adds a handle to each row of the task list. Drop a row between others to change the
+order, or onto the middle of a row to put it inside. The whole subtree moves along. With the handle
+focused, Up and Down move the row among its siblings, Right puts it into the row above and Left
+takes it out of its group.
+
+The change arrives in `onTasksChange` as the new list, with change type `reorder`. Only the order of
+the list and the task's `parentId` change. With `autoSchedule`, a new parent can also push the tasks
+that wait for it.
+
+A task that gets its first child becomes a group: its bar spans the children, and its own dates and
+dependencies are ignored. They stay in your data and apply again once the last child leaves.
+Milestones can't become groups, and a move that would close a dependency cycle is refused. Use
+`canReorderTask(task, parent)` for your own rules; `parent` is `null` at the root level.
+
 <Demo data={demos.grouping} />
 
 ## View modes
 
 `viewMode` switches the timeline scale between `day` (default), `week` and `month`. It shrinks
 the day column derived from `columnWidth` rather than changing the underlying day grid, so drags
-still snap to whole days. `weekStart` controls the header's week numbering and the grid separators.
+still snap to whole days (or [hours](#hours)). `weekStart` controls the header's week numbering and the grid separators.
 
 `locale` (default `'en'`) sets the language of month names and dates - pass `'de'`, or
 `navigator.language` to follow the browser.
@@ -164,7 +183,29 @@ const labels: Partial<GanttLabels> = {
 links with `criticalPathColor`. Independently, any task with a `baseline` gets a thin planned bar
 underneath the actual one - turn those off with `showBaselines={false}`.
 
+A parent task is never critical itself. A task that depends on a parent waits for the parent's
+children, so the path runs through the child that finishes last.
+
 <Demo data={demos.criticalPath} />
+
+## Deadlines and slack
+
+`deadline` on a task is the last day it may end (`YYYY-MM-DD`). The chart puts a marker at the end
+of that day. A task that ends later is overdue: the marker and the values in its list row turn red,
+and the tooltip and `aria-label` say so. The bar keeps its color and gets `data-overdue` for your
+own styles. A parent is measured by the end of its children, and custom bars and tooltips receive
+`isOverdue`. Deadlines only warn. `autoSchedule` can push a task past one.
+
+`showSlack` draws a hatched strip after each bar, as long as the task can slip before it delays the
+end of the project or breaks a deadline. That can be its own deadline, one of a task that waits for
+it, or its parent's. The strips update after each edit. With `workingDays` slack counts working
+days. `getSlack(tasks, isNonWorkingDay)` returns the same numbers as a `Map` of task id to days.
+
+A task without slack is not always on the critical path. Slack uses the dates in your data, while
+`highlightCriticalPath` looks only at durations and dependencies. If there is a free week between
+two critical tasks, the first one has a week of slack.
+
+<Demo data={demos.deadlines} />
 
 ## Milestones
 
@@ -177,10 +218,10 @@ critical path calculation and in auto-scheduling like regular tasks.
 
 ## Auto-scheduling
 
-With `autoSchedule`, moving or resizing a task pushes every finish-to-start successor so it never
-starts before its predecessors end. The cascade is transitive (a whole chain shifts together) and
-picks the latest predecessor when a task has several dependencies. It works with drags, resizes
-and keyboard nudges alike. Turned off by default.
+With `autoSchedule`, moving, resizing or linking a task pushes its successors later until their
+dependencies hold again, whatever their type and lag. Tasks are never pulled earlier. The cascade is
+transitive (a whole chain shifts together) and the strictest dependency wins when a task has
+several. It works with the pointer and the keyboard alike. Turned off by default.
 
 Use `autoSchedule="successors"` to check the edited task and its successors, including dependencies
 through parent summaries. Other branches keep their dates. Both `autoSchedule={true}` and
@@ -205,8 +246,20 @@ dependencies: [
 for finish. `lag` is whole days, negative for a lead. The arrow attaches to the ends the type
 names, `autoSchedule` enforces the constraint and the critical path accounts for it.
 
-Dragging the link connector always creates a finish-to-start link; set other types and lags in
-your data. Code that reads `dependencies` can normalize both shapes with `normalizeDependency`:
+Hover a bar to see a connector at each end. The one you drag from and the end you drop on decide the
+type:
+
+| Drag from | Drop on the bar or its start | Drop on the connector at its finish |
+| --------- | ---------------------------- | ----------------------------------- |
+| finish    | FS                           | FF                                  |
+| start     | SS                           | SF                                  |
+
+With the keyboard, press L on a focused bar to link from its finish or Shift+L from its start. Then
+focus another bar and press Enter to link to its start or Shift+Enter to its finish. Escape cancels.
+
+Two tasks can be tied by several links of different types. `onLinkCreate(fromTaskId, toTaskId, type)`
+and `canCreateLink(from, to, type)` receive the type. A finish-to-start link is stored as a plain id,
+the others as `{ taskId, type }`. Set lags in your data. Code that reads `dependencies` can normalize both shapes with `normalizeDependency`:
 
 ```tsx
 import { normalizeDependency } from 'mantine-gantt';
@@ -244,6 +297,52 @@ const endColumn: GanttColumn = {
 
 <Demo data={demos.workingDays} />
 
+## Hours
+
+With `durationUnit="hour"` a column is one hour. `duration`, `baseline.duration`, `lag` and slack
+count hours, and dates carry a local time without an offset:
+
+```tsx
+<Gantt
+  durationUnit="hour"
+  defaultTasks={[
+    { id: '1', label: 'Setup', startDate: '2026-02-02T08:00', duration: 4, progress: 0 },
+  ]}
+/>
+```
+
+Edits move and resize by whole hours and write dates in the same format. `snapMinutes={30}` or
+`snapMinutes={15}` makes the step shorter, for the pointer and the arrow keys. Durations can then be
+fractions: 1 hour 15 minutes is `1.25`. A step is added to the time a task has, so with full hours a
+task that starts at 9:30 moves to 10:30.
+
+The End column shows the time a task is over, so 4 hours from 8:00 end at 12:00.
+A milestone is a moment: the task after it can start at the same time.
+
+`isNonWorkingDay` is asked about every quarter of an hour, so it can describe working hours, breaks
+included. With `workingDays` only that time counts: a task that starts an hour before closing
+continues the next morning. Compare minutes when work doesn't stop on the hour:
+
+```tsx
+// Monday to Friday, 8:00-16:30
+const isNonWorkingDay = (date: Date) => {
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  return isWeekend(date) || minutes < 8 * 60 || minutes >= 16 * 60 + 30;
+};
+```
+
+A `deadline` can have a time (`2026-02-03T14:00`). Without one it is the end of that day. `startDate`
+and `endDate` of the chart are still whole days.
+
+The day view labels hours, and fewer of them as you zoom out. The week and month views show days.
+A pixel there is worth 12 minutes or more, so zoom in for exact times.
+
+`labels.hours` translates the duration. `taskBar`, `taskUpdated` and `slack` receive the unit as their
+last argument. `getSlack`, `applyAutoSchedule`, `getTaskEndDate` and the other exported date functions
+take it as their last argument too; `getTaskEndDate` returns the time a task is over.
+
+<Demo data={demos.hours} />
+
 ## Deleting dependency links
 
 Click a dependency arrow to delete that link - or Tab to it and press Delete, Backspace, Enter
@@ -254,8 +353,8 @@ mirroring how link creation works.
 
 ## Markers
 
-`markers` draws extra vertical lines next to the today marker: a deadline, a release, a sprint
-end. Each takes a `date` (`YYYY-MM-DD`), an optional `label` and a `color` (default `orange`).
+`markers` draws extra vertical lines next to the today marker: a release, a sprint end. For the
+deadline of a single task, use `deadline`. Each takes a `date` (`YYYY-MM-DD`), an optional `label` and a `color` (default `orange`).
 A marker outside the timeline is not rendered and does not widen it - set `startDate` / `endDate`
 if it has to be visible.
 
@@ -302,7 +401,7 @@ alongside `onTasksChange`.
 The second argument of `onTasksChange(next, change)` describes one edit. `change.updated` and
 `change.previous` contain matching tasks in input order, including automatic shifts. Derived
 summary spans are computed at render time and do not change the stored parent task.
-`change.type` is `move`, `resize`, `progress`, `link-create` or `link-delete`. `change.source` is `pointer` or
+`change.type` is `move`, `resize`, `progress`, `link-create`, `link-delete` or `reorder`. `change.source` is `pointer` or
 `keyboard`. `change.taskId` identifies the edited task, or the target of a link.
 
 ```tsx
