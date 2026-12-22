@@ -1031,6 +1031,81 @@ describe('working-day math', () => {
   });
 });
 
+describe('working time of groups', () => {
+  const milestone = { label: 'm', type: 'milestone', duration: 0, progress: 0 } as const;
+  const group = (id: string, from: string, to: string): GanttTask[] => [
+    { id, label: id, startDate: from, duration: 1, progress: 0 },
+    // Milestones: unlike a task, one stays on its day even when nobody works then.
+    { ...milestone, id: `${id}-a`, parentId: id, startDate: from },
+    { ...milestone, id: `${id}-b`, parentId: id, startDate: to },
+  ];
+  const lunchBreak = (date: Date) =>
+    isWeekend(date) || date.getHours() < 8 || date.getHours() === 12 || date.getHours() >= 16;
+
+  it('matches a day-by-day count for groups of any length', () => {
+    const groups = Array.from({ length: 80 }, (_, i) => {
+      const start = dayjs('2025-12-20').add(i % 40, 'day');
+      const end = start.add(i * 2, 'day');
+      let expected = 0;
+      for (let d = start; !d.isAfter(end, 'day'); d = d.add(1, 'day')) {
+        expected += isWeekend(d.toDate()) ? 0 : 1;
+      }
+      return { id: `g${i}`, start, end, expected };
+    });
+    const tasks = groups.flatMap(({ id, start, end }) =>
+      group(id, start.format('YYYY-MM-DD'), end.format('YYYY-MM-DD'))
+    );
+    const rows = new Map(buildTaskTree(tasks, new Set(), isWeekend).map((r) => [r.task.id, r]));
+    groups.forEach(({ id, expected }) => expect(rows.get(id)!.duration).toBe(expected));
+  });
+
+  it('matches a minute-by-minute count on an hour scale', () => {
+    const groups = Array.from({ length: 40 }, (_, i) => {
+      const start = dayjs('2026-02-05T07:50').add(i * 7, 'minute');
+      const end = start.add(i * 95, 'minute');
+      let minutes = 0;
+      for (let d = start; d.isBefore(end); d = d.add(1, 'minute')) {
+        minutes += lunchBreak(d.toDate()) ? 0 : 1;
+      }
+      return { id: `g${i}`, start, end, minutes };
+    });
+    const tasks = groups.flatMap(({ id, start, end }) =>
+      group(id, start.format('YYYY-MM-DDTHH:mm'), end.format('YYYY-MM-DDTHH:mm'))
+    );
+    const rows = new Map(
+      buildTaskTree(tasks, new Set(), lunchBreak, 'hour').map((r) => [r.task.id, r])
+    );
+    groups.forEach(({ id, minutes }) =>
+      expect(rows.get(id)!.duration).toBeCloseTo(minutes / 60, 3)
+    );
+  });
+
+  it.each(['day', 'hour'] as const)('shares calendar checks between groups by the %s', (unit) => {
+    const tasks = Array.from({ length: 100 }, (_, i) => {
+      const start = dayjs('2026-01-05').add(i, 'day');
+      return group(`g${i}`, start.format('YYYY-MM-DD'), start.add(2, 'year').format('YYYY-MM-DD'));
+    }).flat();
+    // Counted separately, the groups would take 73,000 checks by the day, 7 million by the hour.
+    const limit = unit === 'day' ? 6_000 : 100_000;
+    const calendar = jest.fn(isWeekend);
+    buildTaskTree(tasks, new Set(), calendar, unit);
+    expect(calendar.mock.calls.length).toBeLessThan(limit);
+    calendar.mockClear();
+    applyAutoSchedule(tasks, 'g0-a', calendar, 'successors', unit);
+    expect(calendar.mock.calls.length).toBeLessThan(limit);
+  });
+
+  it('asks the calendar again on the next call', () => {
+    const tasks = group('g', '2026-01-05', '2026-12-31');
+    let off = false;
+    const calendar = () => off;
+    const before = buildTaskTree(tasks, new Set(), calendar)[0].duration;
+    off = true;
+    expect(before).toBe(361);
+    expect(buildTaskTree(tasks, new Set(), calendar)[0].duration).toBe(0);
+  });
+});
+
 describe('shiftTask', () => {
   const task = { startDate: '2026-02-02', duration: 5 };
 

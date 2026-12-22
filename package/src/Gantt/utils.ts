@@ -416,18 +416,65 @@ function addWorkingHours(date: Dayjs, hours: number, isNonWorkingDay?: IsNonWork
   return dayjs(time + direction * left);
 }
 
-/** Working hours between two moments; all of them without a calendar. */
-function countWorkingHours(start: Dayjs, end: Dayjs, isNonWorkingDay?: IsNonWorkingDay): number {
-  let time = start.valueOf();
-  const last = end.valueOf();
-  let total = isNonWorkingDay ? 0 : last - time;
-  while (isNonWorkingDay && time < last) {
-    const slot = slotStart(time);
-    const edge = Math.min(last, slot + SLOT);
-    if (!isNonWorkingDay(new Date(slot))) {
-      total += edge - time;
+const CHUNK = 32;
+/**
+ * Working steps (days or quarters) in each whole chunk counted so far, by the chunk's first step.
+ * Share one only within a single calculation: the calendar may answer differently in the next.
+ */
+type WorkingChunks = Map<number, number>;
+
+/** Working steps in `[from, to)`. Ranges that overlap share the chunks they both cover. */
+function countWorkingSteps(
+  from: number,
+  to: number,
+  isWorking: (step: number) => boolean,
+  chunks: WorkingChunks
+): number {
+  let total = 0;
+  for (let i = from; i < to; ) {
+    if (i % CHUNK !== 0 || i + CHUNK > to) {
+      total += isWorking(i) ? 1 : 0;
+      i++;
+      continue;
     }
-    time = edge;
+    let count = chunks.get(i);
+    if (count === undefined) {
+      count = 0;
+      for (let step = i; step < i + CHUNK; step++) {
+        count += isWorking(step) ? 1 : 0;
+      }
+      chunks.set(i, count);
+    }
+    total += count;
+    i += CHUNK;
+  }
+  return total;
+}
+
+/** Working hours between two moments; all of them without a calendar. */
+function countWorkingHours(
+  start: Dayjs,
+  end: Dayjs,
+  isNonWorkingDay?: IsNonWorkingDay,
+  chunks: WorkingChunks = new Map()
+): number {
+  const time = start.valueOf();
+  const last = end.valueOf();
+  let total = last - time;
+  if (isNonWorkingDay && total <= 0) {
+    total = 0;
+  } else if (isNonWorkingDay) {
+    const isWorking = (slot: number) => !isNonWorkingDay(new Date(slot * SLOT));
+    const from = Math.floor(time / SLOT);
+    const to = Math.ceil(last / SLOT);
+    total = countWorkingSteps(from, to, isWorking, chunks) * SLOT;
+    // The first and the last quarter may be covered only in part.
+    if (total > 0 && isWorking(from)) {
+      total -= time - from * SLOT;
+    }
+    if (total > 0 && isWorking(to - 1)) {
+      total -= to * SLOT - last;
+    }
   }
   // 20 minutes is a third of an hour: enough digits to get the minutes back.
   return Math.round((total / HOUR) * 10_000) / 10_000;
@@ -506,14 +553,19 @@ export function addWorkingDays(
 }
 
 /** Working days in `[start, end]`, both inclusive. */
-function countWorkingDays(start: Dayjs, end: Dayjs, isNonWorkingDay: IsNonWorkingDay): number {
-  let count = 0;
-  for (let d = start; !d.isAfter(end); d = d.add(1, 'day')) {
-    if (!isNonWorkingDay(d.toDate())) {
-      count++;
-    }
-  }
-  return count;
+function countWorkingDays(
+  start: Dayjs,
+  end: Dayjs,
+  isNonWorkingDay: IsNonWorkingDay,
+  chunks: WorkingChunks = new Map()
+): number {
+  // Days are numbered in UTC, where each has 24 hours, but the calendar gets local midnight.
+  const dayNumber = (d: Dayjs) => Date.UTC(d.year(), d.month(), d.date()) / (24 * HOUR);
+  const isWorking = (day: number) => {
+    const utc = new Date(day * 24 * HOUR);
+    return !isNonWorkingDay(new Date(utc.getUTCFullYear(), utc.getUTCMonth(), utc.getUTCDate()));
+  };
+  return countWorkingSteps(dayNumber(start), dayNumber(end) + 1, isWorking, chunks);
 }
 
 /**
@@ -770,7 +822,8 @@ export function buildTaskTree(
   tasks: GanttTask[],
   collapsedIds: Set<string>,
   isNonWorkingDay?: IsNonWorkingDay,
-  unit: GanttDurationUnit = 'day'
+  unit: GanttDurationUnit = 'day',
+  chunks: WorkingChunks = new Map()
 ): GanttTreeRow[] {
   const parentOf = getParentLinks(tasks);
   const childrenOf = new Map<string, GanttTask[]>();
@@ -839,9 +892,9 @@ export function buildTaskTree(
         // `end` is exclusive, hence the day subtracted for the inclusive count.
         duration:
           unit === 'hour'
-            ? countWorkingHours(start, end, isNonWorkingDay)
+            ? countWorkingHours(start, end, isNonWorkingDay, chunks)
             : isNonWorkingDay
-              ? countWorkingDays(start, end.subtract(1, 'day'), isNonWorkingDay)
+              ? countWorkingDays(start, end.subtract(1, 'day'), isNonWorkingDay, chunks)
               : end.diff(start, 'day'),
         progress: total > 0 ? Math.round(weighted / total) : 0,
       };
@@ -1428,6 +1481,7 @@ export function applyAutoSchedule<T extends GanttTask>(
   const affected = new Set([movedTaskId].flat());
   // Once all direct children settle, compute their parent's schedule just once.
   const summaries = new Map<string, GanttTask>();
+  const chunks: WorkingChunks = new Map();
   const schedule = (id: string) => summaries.get(id) ?? next.get(id);
   let changed = false;
   for (const id of order) {
@@ -1441,7 +1495,8 @@ export function applyAutoSchedule<T extends GanttTask>(
         ],
         new Set([id]),
         isNonWorkingDay,
-        unit
+        unit,
+        chunks
       );
       summaries.set(id, getEffectiveTask(rows[0]));
     }
