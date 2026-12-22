@@ -136,7 +136,7 @@ function TaskBarComponent({
   // A summary of nothing but such a milestone still has to be seen.
   const baseWidth = isMilestone
     ? columnWidth
-    : durationToPixels(isSummary ? Math.max(1, span) : span, columnWidth);
+    : durationToPixels(isSummary ? span || 1 : span, columnWidth);
 
   const barColor = task.color
     ? getThemeColor(task.color, theme)

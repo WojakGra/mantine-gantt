@@ -80,7 +80,13 @@ function TimelineGridComponent({
 
       {/* A line per column is one element with a repeating CSS mask instead of a div each. */}
       {viewMode === unit && (
-        <div {...getStyles('gridLine', { style: { height: totalHeight } })} data-days />
+        <div
+          {...getStyles('gridLine', {
+            // The variable on the root is the width before the view's scale.
+            style: { height: totalHeight, ['--gantt-column-width' as string]: `${columnWidth}px` },
+          })}
+          data-days
+        />
       )}
 
       {/* Regular grid lines */}

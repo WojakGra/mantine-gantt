@@ -59,10 +59,12 @@ export function useRowReorder(options: UseRowReorderOptions) {
       }
       const task = tasks.find((t) => t.id === taskId);
       const moved = next?.find((t) => t.id === taskId);
-      // A new parent changes the span its successors wait for; the order alone changes no dates.
+      // Both the old and the new parent change span, and their successors wait for that. The new one
+      // follows from the task itself. The order alone changes no dates.
+      const changed = [taskId, task?.parentId ?? taskId];
       const accepted =
         next &&
-        commitTasks(moved === task ? next : cascade(next, taskId, optsRef.current), {
+        commitTasks(moved === task ? next : cascade(next, changed, optsRef.current), {
           type: 'reorder',
           source,
           taskId,

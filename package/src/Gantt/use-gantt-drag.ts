@@ -50,10 +50,10 @@ export function edgeScrollSpeed(fromStart: number, fromEnd: number): number {
   return fromEnd < EDGE_THRESHOLD ? speed(fromEnd) : 0;
 }
 
-/** Push successors later so their dependencies hold after `taskId` was edited or linked. */
+/** Push successors later so their dependencies hold after `taskId` (one or several) was edited or linked. */
 export function cascade(
   tasks: GanttTask[],
-  taskId: string,
+  taskId: string | string[],
   {
     autoSchedule,
     isNonWorkingDay,

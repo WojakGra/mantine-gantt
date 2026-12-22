@@ -1245,7 +1245,11 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
 
               {markers?.map((marker, index) => {
                 const date = dayjs(marker.date);
-                if (!date.isValid() || date.isBefore(bounds.start) || date.isAfter(displayEnd)) {
+                if (
+                  !date.isValid() ||
+                  date.isBefore(bounds.start) ||
+                  !date.isBefore(displayEnd.add(1, unit))
+                ) {
                   return null;
                 }
                 return (

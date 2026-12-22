@@ -37,7 +37,12 @@ export function formatDate(
  * as `0202-...`; taken literally it would stretch the timeline over eighteen centuries.
  */
 export function isScheduled({ startDate }: Pick<GanttTask, 'startDate'>): boolean {
-  return !/^0\d{3}-/.test(startDate) && dayjs(startDate).isValid();
+  if (/^0\d{3}-/.test(startDate) || !dayjs(startDate).isValid()) {
+    return false;
+  }
+  // dayjs rolls 2026-02-30 over to March 2. Only the day is compared: a zone can shift the rest.
+  const day = /^\d{4}-\d\d-\d\d/.exec(startDate)?.[0];
+  return !day || dayjs(day).format('YYYY-MM-DD') === day;
 }
 
 /** Units from `from` to `to`: whole days, but exact hours, so 9:30 is drawn between two columns. */
@@ -388,7 +393,7 @@ const SLOT = HOUR / SLOTS_PER_HOUR;
 const MAX_IDLE_SLOTS = 366 * 24 * SLOTS_PER_HOUR;
 
 /** Start of the quarter `time` is in. Every time zone is a whole number of quarters off UTC. */
-const slotStart = (time: number) => time - (time % SLOT);
+const slotStart = (time: number) => Math.floor(time / SLOT) * SLOT;
 
 /** Move by working time, to the minute. Going forward it may stop right where the work does. */
 function addWorkingHours(date: Dayjs, hours: number, isNonWorkingDay?: IsNonWorkingDay): Dayjs {
@@ -656,6 +661,9 @@ export function normalizeDependency(
     : { taskId: dependency.taskId, type: dependency.type ?? 'FS', lag: dependency.lag ?? 0 };
 }
 
+/** Length of a task without children: a milestone has none, whatever its `duration` says. */
+const leafDuration = (task: GanttTask) => (task.type === 'milestone' ? 0 : task.duration);
+
 /** Ids of the tasks `task` depends on, whatever shape each dependency is written in. */
 function dependencyIds(task: GanttTask | undefined): string[] {
   return (task?.dependencies ?? []).map((dep) => normalizeDependency(dep).taskId);
@@ -691,6 +699,10 @@ export function wouldCreateCycle(tasks: GanttTask[], fromId: string, toId: strin
       continue;
     }
     visited.add(id);
+    // A parent's own dependencies are ignored by scheduling.
+    if (childrenOf.has(id)) {
+      continue;
+    }
     // A dependency on one's own ancestor is ignored by scheduling: it waits for no one.
     dependencyIds(byId.get(id)).forEach((dep) =>
       stack.push({ id: dep, expand: !isAncestor(dep, id) })
@@ -798,8 +810,11 @@ export function buildTaskTree(
       const start = dayjs(task.startDate);
       env = {
         start,
-        end: start.add(getTaskSpan(task.startDate, task.duration, isNonWorkingDay, unit), unit),
-        duration: task.duration,
+        end: start.add(
+          getTaskSpan(task.startDate, leafDuration(task), isNonWorkingDay, unit),
+          unit
+        ),
+        duration: leafDuration(task),
         progress: task.progress,
       };
     } else {
@@ -921,7 +936,7 @@ function computeCpm(
   const { parentOf, childrenOf, isAncestor } = getHierarchy(tasks);
   const byId = new Map(tasks.map((t) => [t.id, t]));
   // At its actual date even a milestone takes a day (not an hour): what follows starts the next one.
-  const lengthOf = (id: string) => Math.max(actual?.minLength ?? 0, byId.get(id)!.duration);
+  const lengthOf = (id: string) => Math.max(actual?.minLength ?? 0, leafDuration(byId.get(id)!));
   const dependencies = new Map(
     tasks.map((t) => [
       t.id,
@@ -1178,25 +1193,37 @@ export function buildSuccessorMap(tasks: GanttTask[]): Map<string, string[]> {
   return successors;
 }
 
-/**
- * How many tasks sit on a scheduling cycle or wait for one: over dependencies plus the hierarchy,
- * where a parent waits for its children. These are the tasks auto-scheduling can't place.
- */
-function countStuckTasks(tasks: GanttTask[]): number {
+/** What each task waits for when scheduled: a parent for its children, a leaf for its dependencies. */
+function getWaitsFor(tasks: GanttTask[]): Map<string, Set<string>> {
   const { childrenOf, isAncestor } = getHierarchy(tasks);
-  const ids = new Set(tasks.map((t) => t.id));
-  const edges = new Map<string, string[]>();
-  tasks.forEach((task) => {
-    const waitsFor =
-      childrenOf.get(task.id) ??
-      dependencyIds(task).filter((dep) => ids.has(dep) && !isAncestor(dep, task.id));
-    waitsFor.forEach((id) => {
-      const list = edges.get(id) ?? [];
-      list.push(task.id);
-      edges.set(id, list);
-    });
-  });
-  return tasks.length - topologicalOrder(tasks, edges).length;
+  return new Map(
+    tasks.map((task) => [
+      task.id,
+      new Set(
+        childrenOf.get(task.id) ?? dependencyIds(task).filter((dep) => !isAncestor(dep, task.id))
+      ),
+    ])
+  );
+}
+
+/** True when `next` has a scheduling cycle that `tasks` did not: one through a new edge. */
+function addsCycle(tasks: GanttTask[], next: GanttTask[]): boolean {
+  const before = getWaitsFor(tasks);
+  const after = getWaitsFor(next);
+  const reaches = (from: string, to: string) => {
+    // A Set can grow while it is being iterated.
+    const seen = new Set([from]);
+    for (const id of seen) {
+      if (id === to) {
+        return true;
+      }
+      after.get(id)?.forEach((other) => seen.add(other));
+    }
+    return false;
+  };
+  return Array.from(after).some(([id, targets]) =>
+    Array.from(targets).some((target) => !before.get(id)!.has(target) && reaches(target, id))
+  );
 }
 
 /** A place in the tree: before a sibling, or last under the parent (undefined = root). */
@@ -1241,7 +1268,7 @@ export function moveTask<T extends GanttTask>(
     ...rest.slice(index),
   ];
   if (!sameParent) {
-    return countStuckTasks(next) > countStuckTasks(tasks) ? null : next;
+    return addsCycle(tasks, next) ? null : next;
   }
   const siblings = (list: T[]) => list.filter((t) => parentOf.get(t.id) === parentId);
   const before = siblings(tasks);
@@ -1361,7 +1388,7 @@ function topologicalOrder(tasks: GanttTask[], edges: Map<string, string[]>) {
 }
 
 /**
- * Auto-scheduling cascade: after `movedTaskId` moved/resized, push every transitive
+ * Auto-scheduling cascade: after `movedTaskId` (one or several tasks) moved/resized, push every transitive
  * successor later until its dependencies (any type, with lag) hold again. The default
  * scope also repairs unrelated branches for compatibility. Never pulls a
  * task earlier. Only leaves
@@ -1372,7 +1399,7 @@ function topologicalOrder(tasks: GanttTask[], edges: Map<string, string[]>) {
  */
 export function applyAutoSchedule<T extends GanttTask>(
   tasks: T[],
-  movedTaskId: string,
+  movedTaskId: string | string[],
   isNonWorkingDay?: IsNonWorkingDay,
   scope: 'successors' | 'all' = 'all',
   unit: GanttDurationUnit = 'day'
@@ -1398,7 +1425,7 @@ export function applyAutoSchedule<T extends GanttTask>(
   parentOf.forEach((parentId, id) => edges.set(id, [...(edges.get(id) ?? []), parentId]));
 
   const order = topologicalOrder(tasks, edges);
-  const affected = new Set([movedTaskId]);
+  const affected = new Set([movedTaskId].flat());
   // Once all direct children settle, compute their parent's schedule just once.
   const summaries = new Map<string, GanttTask>();
   const schedule = (id: string) => summaries.get(id) ?? next.get(id);
@@ -1427,6 +1454,7 @@ export function applyAutoSchedule<T extends GanttTask>(
     if (group || !isScheduled(task)) {
       continue;
     }
+    const duration = leafDuration(task);
     // Earliest allowed start: the latest of what each dependency demands.
     let earliestStart: Dayjs | null = null;
     for (const raw of task.dependencies ?? []) {
@@ -1437,16 +1465,22 @@ export function applyAutoSchedule<T extends GanttTask>(
       }
       const from =
         type[0] === 'F'
-          ? getTaskEndDate(dep.startDate, dep.duration, isNonWorkingDay, unit)
+          ? getTaskEndDate(
+              dep.startDate,
+              summaries.has(taskId) ? dep.duration : leafDuration(dep),
+              isNonWorkingDay,
+              unit
+            )
           : dayjs(dep.startDate);
       let minStart: Dayjs;
       if (unit === 'hour') {
-        // Ends are moments here: each type simply ties one to another.
+        // Ends are moments here: each type simply ties one to another. Two with no working time
+        // between them (Friday 16:00, Monday 8:00) count as the same one, as in getSlack.
         minStart = addWorkingHours(from, lag, isNonWorkingDay);
         // A milestone may stay where the work stops, anything longer waits until it resumes.
-        if (task.duration > 0) {
+        if (duration > 0) {
           minStart = nextWorkingTime(
-            type[1] === 'F' ? addWorkingHours(minStart, -task.duration, isNonWorkingDay) : minStart,
+            type[1] === 'F' ? addWorkingHours(minStart, -duration, isNonWorkingDay) : minStart,
             isNonWorkingDay
           );
         }
@@ -1457,7 +1491,7 @@ export function applyAutoSchedule<T extends GanttTask>(
         minStart = addWorkingDays(from, offset, isNonWorkingDay);
         if (type[1] === 'F') {
           // The constraint is on the end: walk back by the task's own length.
-          minStart = addWorkingDays(minStart, -Math.max(0, task.duration - 1), isNonWorkingDay);
+          minStart = addWorkingDays(minStart, -Math.max(0, duration - 1), isNonWorkingDay);
         }
       }
       if (!earliestStart || minStart.isAfter(earliestStart)) {

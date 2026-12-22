@@ -45,7 +45,10 @@ Breaking changes and migration notes per release. Everything else is in the
   back to one of the parent's children. It used to be created and silently stopped `autoSchedule`
   for those tasks. `wouldCreateCycle` returns `true` for it.
 - A task with an empty, invalid or half-typed (`0202-02-02`) `startDate` no longer crashes or
-  freezes the chart. It keeps its row in the task list and draws no bar.
+  freezes the chart. It keeps its row in the task list and draws no bar. The same goes for a day the
+  calendar does not have (`2026-02-30`), which used to be drawn as March 2.
+- A `duration` left on a milestone no longer pushes its successors with `autoSchedule`, stretches its
+  parent's bar or changes the critical path.
 - A drag interrupted by the browser or OS (`pointercancel`) is dropped instead of committed.
 - A parent's bar covers the day of a milestone that closes it. `row.duration` and `row.span` of
   such a parent grow by a day, and `autoSchedule` places its successors after the milestone.

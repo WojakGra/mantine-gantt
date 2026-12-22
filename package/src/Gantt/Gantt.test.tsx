@@ -2756,6 +2756,36 @@ describe('row reorder', () => {
     expect(history!.tasks).toBe(tasks);
     expect(order(container)).toEqual(['a', 'p', 'b', 'm', 'x']);
   });
+
+  it('a child moved out pushes what waits for its old parent', () => {
+    const onTasksChange = jest.fn();
+    const list: GanttTask[] = [
+      { id: 'p', label: 'P', startDate: '2026-02-02', duration: 1, progress: 0 },
+      { id: 'c1', label: 'C1', startDate: '2026-02-02', duration: 1, progress: 0, parentId: 'p' },
+      { id: 'c2', label: 'C2', startDate: '2026-02-10', duration: 1, progress: 0, parentId: 'p' },
+      {
+        id: 's',
+        label: 'S',
+        startDate: '2026-02-02',
+        duration: 1,
+        progress: 0,
+        dependencies: [{ taskId: 'p', type: 'SS' }],
+      },
+    ];
+    const { container } = render(
+      <Gantt
+        defaultTasks={list}
+        withRowReorder
+        autoSchedule="successors"
+        onTasksChange={onTasksChange}
+      />
+    );
+    handle(container, 'c1').focus();
+    fireEvent.keyDown(handle(container, 'c1'), { key: 'ArrowLeft' });
+    const next: GanttTask[] = onTasksChange.mock.lastCall[0];
+    expect(next.find((t) => t.id === 'c1')!.parentId).toBeUndefined();
+    expect(next.find((t) => t.id === 's')!.startDate).toBe('2026-02-10');
+  });
 });
 
 describe('deadline and slack', () => {
@@ -2901,6 +2931,49 @@ describe('durationUnit="hour"', () => {
     document.querySelector<HTMLElement>(`.mantine-Gantt-taskBar[data-task-id="${id}"]`)!;
   const texts = (selector: string) =>
     Array.from(document.querySelectorAll(`.mantine-Gantt-${selector}`), (n) => n.textContent);
+
+  it('draws a marker inside the last hour, but not after it', () => {
+    const { container } = render(
+      <Gantt
+        tasks={tasks}
+        {...props}
+        markers={[{ date: '2026-02-02T23:30' }, { date: '2026-02-03T00:00' }]}
+      />
+    );
+    const markers = container.querySelectorAll('.mantine-Gantt-marker');
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toHaveStyle({ left: '940px' });
+  });
+
+  it('draws a group shorter than an hour at its length', () => {
+    render(
+      <Gantt
+        tasks={[
+          { id: 'g', label: 'G', startDate: '2026-02-02T08:00', duration: 1, progress: 0 },
+          {
+            id: 'c',
+            label: 'C',
+            startDate: '2026-02-02T08:00',
+            duration: 0.25,
+            progress: 0,
+            parentId: 'g',
+          },
+        ]}
+        {...props}
+      />
+    );
+    expect(bar('g')).toHaveStyle({ width: '10px' });
+  });
+
+  it('repeats the grid lines at the drawn column width', () => {
+    // The week view divides the width by 8, wide enough here to keep a line per hour.
+    const { container } = render(
+      <Gantt tasks={tasks} {...props} viewMode="week" columnWidth={80} />
+    );
+    expect(bar('a')).toHaveStyle({ width: '40px' });
+    const line = container.querySelector<HTMLElement>('.mantine-Gantt-gridLine[data-days]')!;
+    expect(line.style.getPropertyValue('--gantt-column-width')).toBe('10px');
+  });
 
   it('draws an hour per column', () => {
     render(<Gantt tasks={tasks} {...props} />);
