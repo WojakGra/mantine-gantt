@@ -1,8 +1,8 @@
 import type { Dayjs } from 'dayjs';
 import React, { useMemo } from 'react';
 import type { GetStylesApi } from '@mantine/core';
-import type { GanttFactory } from './types';
-import { isWeekend } from './utils';
+import type { GanttDurationUnit, GanttFactory } from './types';
+import { calendarCells, dateToPixel, getOffParts, isWeekend, startOfWeek } from './utils';
 
 interface TimelineGridProps {
   startDate: Dayjs;
@@ -11,10 +11,12 @@ interface TimelineGridProps {
   rowCount: number;
   rowHeight: number;
   getStyles: GetStylesApi<GanttFactory>;
-  viewMode: 'day' | 'week' | 'month';
+  /** The smallest thing drawn; equal to `unit` when every column is. */
+  viewMode: 'hour' | 'day' | 'week' | 'month';
+  unit: GanttDurationUnit;
   weekStart: 0 | 1;
   isNonWorkingDay?: (date: Date) => boolean;
-  /** Day columns `[firstDay, lastDay)` whose shading is rendered in day view. */
+  /** Columns `[firstDay, lastDay)` whose shading is rendered. */
   firstDay: number;
   lastDay: number;
 }
@@ -27,87 +29,70 @@ function TimelineGridComponent({
   rowHeight,
   getStyles,
   viewMode,
+  unit,
   weekStart,
   isNonWorkingDay = isWeekend,
   firstDay,
   lastDay,
 }: TimelineGridProps) {
-  // Generate day-based grid data (always needed for positioning)
-  const dayGridData = useMemo(() => {
-    const columns: Array<{ x: number; isWeekend: boolean; date: Dayjs }> = [];
-    let current = startDate;
-    let x = 0;
+  // Non-working time to shade: only the visible columns, and only when columns are drawn.
+  const offParts = useMemo(
+    () =>
+      viewMode === unit
+        ? Array.from({ length: Math.max(0, lastDay - firstDay) }, (_, i) => firstDay + i).flatMap(
+            (column) =>
+              getOffParts(startDate.add(column, unit), isNonWorkingDay, unit).map(
+                ([from, length]) => ({ from: column + from, length })
+              )
+          )
+        : [],
+    [viewMode, unit, firstDay, lastDay, startDate, isNonWorkingDay]
+  );
 
-    while (current.isBefore(endDate) || current.isSame(endDate, 'day')) {
-      columns.push({ x, isWeekend: isNonWorkingDay(current.toDate()), date: current });
-      current = current.add(1, 'day');
-      x += columnWidth;
+  // The next tier is a line, the one after it a major line: days within weeks, weeks within
+  // months. Columns come from CSS, so there the major lines are the only ones here.
+  const [lines, majorLines] = useMemo(() => {
+    const starts = (by: 'day' | 'week' | 'month') =>
+      calendarCells(startDate, endDate, by, unit, weekStart)
+        .filter(({ date }) =>
+          date.isSame(by === 'week' ? startOfWeek(date, weekStart) : date.startOf(by))
+        )
+        .map(({ date }) => dateToPixel(date, startDate, columnWidth, unit));
+    if (viewMode === unit) {
+      return [[], starts(unit === 'hour' ? 'day' : 'week')];
     }
-
-    return columns;
-  }, [startDate, endDate, columnWidth, isNonWorkingDay]);
-
-  // Generate week separator positions
-  const weekSeparators = useMemo(() => {
-    const separators: number[] = [];
-    dayGridData.forEach((col) => {
-      // Add separator at the start of each week (weekStart: 0 = Sunday, 1 = Monday)
-      if (col.date.day() === weekStart) {
-        separators.push(col.x);
-      }
-    });
-    return separators;
-  }, [dayGridData, weekStart]);
-
-  // Generate month separator positions
-  const monthSeparators = useMemo(() => {
-    const separators: number[] = [];
-    dayGridData.forEach((col) => {
-      // Add separator at the start of each month
-      if (col.date.date() === 1) {
-        separators.push(col.x);
-      }
-    });
-    return separators;
-  }, [dayGridData]);
+    return viewMode === 'day' ? [starts('day'), starts('week')] : [starts('week'), starts('month')];
+  }, [viewMode, unit, startDate, endDate, columnWidth, weekStart]);
 
   const totalHeight = rowCount * rowHeight;
 
-  // Day view: a line per day, weeks as major lines. Week/month view: weeks, months as major.
-  // The day lines are one element with a repeating CSS mask instead of a div per day.
-  const gridLines = viewMode === 'day' ? [] : weekSeparators;
-  const majorGridLines = viewMode === 'day' ? weekSeparators : monthSeparators;
-
   return (
     <div {...getStyles('timelineGrid', { style: { height: totalHeight } })}>
-      {/* Weekend backgrounds (only in day view) */}
-      {viewMode === 'day' &&
-        dayGridData
-          .slice(firstDay, lastDay)
-          .filter((col) => col.isWeekend)
-          .map((col) => (
-            <div
-              key={`weekend-${col.x}`}
-              {...getStyles('weekendBackground', {
-                style: { left: col.x, width: columnWidth, height: totalHeight },
-              })}
-            />
-          ))}
+      {/* Weekend backgrounds (only when every column is drawn) */}
+      {offParts.map(({ from, length }) => (
+        <div
+          key={`weekend-${from}`}
+          {...getStyles('weekendBackground', {
+            style: { left: from * columnWidth, width: length * columnWidth, height: totalHeight },
+          })}
+        />
+      ))}
 
-      {viewMode === 'day' && (
+      {/* A line per column is one element with a repeating CSS mask instead of a div each. */}
+      {viewMode === unit && (
         <div {...getStyles('gridLine', { style: { height: totalHeight } })} data-days />
       )}
 
       {/* Regular grid lines */}
-      {gridLines.map((x, index) => (
+      {lines.map((x, index) => (
         <div
           key={`line-${index}`}
           {...getStyles('gridLine', { style: { left: x - 1, height: totalHeight } })}
         />
       ))}
 
-      {/* Major grid lines (week/month boundaries) */}
-      {majorGridLines.map((x, index) => (
+      {/* Major grid lines */}
+      {majorLines.map((x, index) => (
         <div
           key={`major-${index}`}
           {...getStyles('majorGridLine', { style: { left: x - 1, height: totalHeight } })}

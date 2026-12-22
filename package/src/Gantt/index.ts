@@ -9,6 +9,7 @@ export type {
   GanttMarker,
   GanttDependency,
   GanttDependencyType,
+  GanttDurationUnit,
   GanttLabels,
   GanttTreeRow,
   GanttStylesNames,
@@ -31,10 +32,11 @@ export {
   addWorkingDays,
   getTaskSpan,
   isWeekend,
+  getSlack,
 } from './utils';
 
 export { useGantt, type GanttController } from './use-gantt';
-export { useGanttHistory } from './use-gantt-history';
+export { useGanttHistory, type GanttHistoryControls } from './use-gantt-history';
 export {
   GanttToolbar,
   type GanttToolbarProps,

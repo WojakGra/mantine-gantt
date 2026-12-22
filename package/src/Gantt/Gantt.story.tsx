@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { MantineProvider } from '@mantine/core';
 import { Gantt } from './Gantt';
 import type { GanttTask } from './types';
+import { useGanttHistory } from './use-gantt-history';
+import { isWeekend } from './utils';
 
 const mockTasks: GanttTask[] = [
   {
@@ -888,6 +890,171 @@ export function MilestoneCriticalPath() {
   return (
     <div style={{ padding: 20, height: 400 }}>
       <Gantt defaultTasks={milestoneTasks} highlightCriticalPath criticalPathColor="red" />
+    </div>
+  );
+}
+
+export function ToolbarAndHistory() {
+  // The history's props bring the undo and redo buttons; Ctrl+Z and Ctrl+Y work too.
+  const history = useGanttHistory(mockTasks);
+  return (
+    <div style={{ padding: 20, height: 600 }}>
+      <Gantt {...history.ganttProps} withToolbar />
+    </div>
+  );
+}
+
+export function ResizingAndProgress() {
+  // Drag the divider, the column edges, or the handle under a bar.
+  return (
+    <div style={{ padding: 20, height: 600 }}>
+      <Gantt
+        defaultTasks={mockTasks}
+        resizableTaskList
+        resizableColumns
+        withProgressDrag
+        highlightDependencies
+      />
+    </div>
+  );
+}
+
+export function RowReorder() {
+  // Drag a row by its handle, or focus the handle and use the arrow keys.
+  const history = useGanttHistory(groupedTasks);
+  return (
+    <div style={{ padding: 20, height: 600 }}>
+      <Gantt {...history.ganttProps} withRowReorder withToolbar autoSchedule />
+    </div>
+  );
+}
+
+export function LinkTypes() {
+  // Drag from either end of a bar to either end of another: FS, SS, FF or SF.
+  const tasks: GanttTask[] = [
+    { id: '1', label: 'Pour concrete', startDate: '2026-05-04', duration: 5, progress: 0 },
+    { id: '2', label: 'Cure', startDate: '2026-05-05', duration: 4, progress: 0, color: 'teal' },
+    { id: '3', label: 'Inspect', startDate: '2026-05-06', duration: 3, progress: 0, color: 'red' },
+  ];
+  const history = useGanttHistory(tasks);
+  return (
+    <div style={{ padding: 20, height: 400 }}>
+      <Gantt {...history.ganttProps} withToolbar autoSchedule />
+    </div>
+  );
+}
+
+export function DeadlinesAndSlack() {
+  // Testing ends after its deadline; the hatched strips show how far a task can slip.
+  const tasks: GanttTask[] = [
+    { id: '1', label: 'Research', startDate: '2026-02-02', duration: 4, progress: 100 },
+    {
+      id: '2',
+      label: 'Copywriting',
+      startDate: '2026-02-06',
+      duration: 3,
+      progress: 40,
+      dependencies: ['1'],
+      deadline: '2026-02-10',
+    },
+    {
+      id: '3',
+      label: 'Development',
+      startDate: '2026-02-06',
+      duration: 8,
+      progress: 20,
+      dependencies: ['1'],
+    },
+    {
+      id: '4',
+      label: 'Testing',
+      startDate: '2026-02-14',
+      duration: 4,
+      progress: 0,
+      dependencies: ['2', '3'],
+      deadline: '2026-02-16',
+    },
+    {
+      id: '5',
+      label: 'Launch',
+      startDate: '2026-02-18',
+      duration: 0,
+      progress: 0,
+      type: 'milestone',
+      dependencies: ['4'],
+      deadline: '2026-02-20',
+    },
+  ];
+  return (
+    <div style={{ padding: 20, height: 400 }}>
+      <Gantt defaultTasks={tasks} showSlack />
+    </div>
+  );
+}
+
+/** Monday to Friday, 8:00-16:30. */
+const isOffHours = (date: Date) => {
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  return isWeekend(date) || minutes < 8 * 60 || minutes >= 16 * 60 + 30;
+};
+
+const shiftTasks: GanttTask[] = [
+  { id: '1', label: 'Strip the floor', startDate: '2026-02-02T08:00', duration: 4, progress: 100 },
+  {
+    id: '2',
+    label: 'Level the base',
+    startDate: '2026-02-02T12:00',
+    duration: 3,
+    progress: 40,
+    dependencies: ['1'],
+    color: 'teal',
+  },
+  {
+    id: '3',
+    label: 'Lay the panels',
+    startDate: '2026-02-02T15:00',
+    duration: 4.5,
+    progress: 0,
+    dependencies: ['2'],
+  },
+  {
+    id: '4',
+    label: 'Handover',
+    startDate: '2026-02-03T11:00',
+    duration: 0,
+    progress: 0,
+    type: 'milestone',
+    dependencies: ['3'],
+    deadline: '2026-02-03T14:00',
+  },
+];
+
+export function Hours() {
+  const [snapMinutes, setSnapMinutes] = useState<15 | 30 | 60>(30);
+  const history = useGanttHistory(shiftTasks);
+  return (
+    <div style={{ padding: 20, height: 400 }}>
+      <label style={{ display: 'block', marginBottom: 10 }}>
+        Snap to{' '}
+        <select
+          value={snapMinutes}
+          onChange={(e) => setSnapMinutes(Number(e.currentTarget.value) as 15 | 30 | 60)}
+        >
+          <option value={15}>15 min</option>
+          <option value={30}>30 min</option>
+          <option value={60}>1 h</option>
+        </select>
+      </label>
+      <Gantt
+        {...history.ganttProps}
+        withToolbar
+        durationUnit="hour"
+        snapMinutes={snapMinutes}
+        workingDays
+        isNonWorkingDay={isOffHours}
+        autoSchedule
+        showSlack
+      />
     </div>
   );
 }

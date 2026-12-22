@@ -142,6 +142,10 @@ package/node_modules
 package/LICENSE
 package/README.md
 
+# Playwright
+test-results
+playwright-report
+
 docs/next-env.d.ts
 docs/docgen.json
 

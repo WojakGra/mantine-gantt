@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { GanttChange, GanttProps, GanttDragType, GanttLabels, GanttTask } from './types';
+import type {
+  GanttChange,
+  GanttDependencyType,
+  GanttDragType,
+  GanttDurationUnit,
+  GanttLabels,
+  GanttLinkEnd,
+  GanttProps,
+  GanttTask,
+} from './types';
 import {
   applyAutoSchedule,
   normalizeDependency,
   shiftTask,
-  snapToGrid,
+  snapDelta,
   wouldCreateCycle,
   type IsNonWorkingDay,
 } from './utils';
@@ -19,10 +28,47 @@ const DRAG_ACTIVATION_DISTANCE = 5;
 const LONG_PRESS_MS = 300;
 const LONG_PRESS_TOLERANCE = 10;
 
-/** Id of the task bar under a client point, via the DOM (`data-task-id`). */
-function taskIdAt(clientX: number, clientY: number): string | null {
-  const el = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-task-id]');
-  return el?.dataset.taskId ?? null;
+/**
+ * Task bar under a client point, via the DOM (`data-task-id`), and the end of it a link dropped
+ * there is tied to: the start, unless the point is on the connector at the bar's finish.
+ */
+function linkTargetAt(clientX: number, clientY: number) {
+  const el = document.elementFromPoint(clientX, clientY);
+  const taskId = el?.closest<HTMLElement>('[data-task-id]')?.dataset.taskId;
+  const end: GanttLinkEnd = el?.closest('[data-link-end="end"]') ? 'end' : 'start';
+  return taskId === undefined ? null : { taskId, end };
+}
+
+/** Signed auto-scroll speed for a pointer this far from the start and end edge of a scroller. */
+export function edgeScrollSpeed(fromStart: number, fromEnd: number): number {
+  // 0 at the threshold, full speed at the edge - and no faster past it.
+  const speed = (distance: number) =>
+    Math.ceil(Math.min(1, 1 - distance / EDGE_THRESHOLD) * MAX_SCROLL_SPEED);
+  if (fromStart < EDGE_THRESHOLD) {
+    return -speed(fromStart);
+  }
+  return fromEnd < EDGE_THRESHOLD ? speed(fromEnd) : 0;
+}
+
+/** Push successors later so their dependencies hold after `taskId` was edited or linked. */
+export function cascade(
+  tasks: GanttTask[],
+  taskId: string,
+  {
+    autoSchedule,
+    isNonWorkingDay,
+    unit,
+  }: Pick<UseGanttDragOptions, 'autoSchedule' | 'isNonWorkingDay' | 'unit'>
+) {
+  return autoSchedule
+    ? applyAutoSchedule(
+        tasks,
+        taskId,
+        isNonWorkingDay,
+        autoSchedule === true ? 'all' : autoSchedule,
+        unit
+      )
+    : tasks;
 }
 
 /** Live drag state, shared with TaskBar (bar geometry) and DependencyLinks (arrows + link line). */
@@ -33,13 +79,15 @@ export interface GanttDragState {
   deltaX: number;
   /** For a `link` drag: cursor position in timelineContent coordinates. */
   linkCursor: { x: number; y: number } | null;
-  /** For a `link` drag: id of the task currently under the cursor (never the source). */
-  dropTargetId: string | null;
+  /** For a `link` drag: the end of the source bar it leaves from. */
+  linkFrom: GanttLinkEnd;
+  /** For a `link` drag: the task end currently under the cursor (never the source). */
+  dropTarget: { taskId: string; end: GanttLinkEnd } | null;
 }
 
 export interface UseGanttDragOptions {
   tasks: GanttTask[];
-  canLink: (from: GanttTask, to: GanttTask) => boolean;
+  canLink: (from: GanttTask, to: GanttTask, type: GanttDependencyType) => boolean;
   /** Commit a fully computed task list. The hook never assumes the state is local. */
   commitTasks: (next: GanttTask[], operation: Omit<GanttChange, 'updated' | 'previous'>) => boolean;
   /** Effective column width in px (already adjusted for viewMode). */
@@ -49,11 +97,15 @@ export interface UseGanttDragOptions {
   /** Positioned content - its rect maps client coords to timeline pixels. */
   contentRef: React.RefObject<HTMLDivElement | null>;
   onTaskUpdate?: (task: GanttTask) => void;
-  onLinkCreate?: (fromTaskId: string, toTaskId: string) => void;
-  /** Cascade successors after a move/resize commit. */
+  onLinkCreate?: GanttProps['onLinkCreate'];
+  /** Cascade successors after a move/resize/link commit. */
   autoSchedule?: GanttProps['autoSchedule'];
   /** Working-day calendar; set only when the chart counts durations in working days. */
   isNonWorkingDay?: IsNonWorkingDay;
+  /** What one column stands for. */
+  unit: GanttDurationUnit;
+  /** Length of one step of an edit, in units. */
+  snap: number;
   /** Push a message to the aria-live region (drag/keyboard commits). */
   announce?: (message: string) => void;
   labels: GanttLabels;
@@ -62,6 +114,7 @@ export interface UseGanttDragOptions {
 interface DragRef {
   type: GanttDragType;
   taskId: string;
+  linkFrom: GanttLinkEnd;
   /** Pointer that owns the drag; events from any other pointer (a second finger) are ignored. */
   pointerId: number;
   startClientX: number;
@@ -77,11 +130,19 @@ interface DragRef {
 export interface UseGanttDragReturn {
   state: GanttDragState | null;
   /** Begin a drag from a pointerdown on the bar / a resize handle / the link connector. */
-  startDrag: (type: GanttDragType, taskId: string, event: React.PointerEvent) => void;
+  startDrag: (
+    type: GanttDragType,
+    taskId: string,
+    event: React.PointerEvent,
+    linkFrom?: GanttLinkEnd
+  ) => void;
+  /** Keyboard linking: pick the source end, then complete on another task (Escape cancels). */
+  startLink: (taskId: string, from: GanttLinkEnd) => void;
+  completeLink: (taskId: string, end: GanttLinkEnd) => void;
   /** True for one frame after a real drag, so the trailing click doesn't fire onTaskClick. */
   didDrag: () => boolean;
-  /** Keyboard nudge: move / resize a task by whole days and announce it. */
-  nudge: (taskId: string, action: 'move' | 'resize', days: number) => void;
+  /** Keyboard nudge: move / resize a task by one step (1 or -1) and announce it. */
+  nudge: (taskId: string, action: 'move' | 'resize', direction: 1 | -1) => void;
 }
 
 /**
@@ -99,8 +160,10 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
   optsRef.current = options;
 
   const dragRef = useRef<DragRef | null>(null);
+  // Source of a link started from the keyboard, waiting for its target.
+  const keyboardLinkRef = useRef<{ taskId: string; from: GanttLinkEnd } | null>(null);
   // Latest endDrag, so the document listeners below can stay referentially stable.
-  const endDragRef = useRef<(commitDrag: boolean) => void>(() => {});
+  const endDragRef = useRef<(commitDrag: boolean, stillPressed?: boolean) => void>(() => {});
   const rafRef = useRef<number | null>(null);
   const scrollVec = useRef({ x: 0, y: 0 });
   const didDragRef = useRef(false);
@@ -128,13 +191,14 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       const x = rect ? drag.lastClientX - rect.left : 0;
       const y = rect ? drag.lastClientY - rect.top : 0;
       // ponytail: elementFromPoint per move is fine; cache row rects on drag start if it ever shows up hot.
-      const targetId = taskIdAt(drag.lastClientX, drag.lastClientY);
+      const target = linkTargetAt(drag.lastClientX, drag.lastClientY);
       setState({
         type: 'link',
         taskId: drag.taskId,
         deltaX: 0,
         linkCursor: { x, y },
-        dropTargetId: targetId && targetId !== drag.taskId ? targetId : null,
+        linkFrom: drag.linkFrom,
+        dropTarget: target && target.taskId !== drag.taskId ? target : null,
       });
       return;
     }
@@ -145,7 +209,8 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       taskId: drag.taskId,
       deltaX,
       linkCursor: null,
-      dropTargetId: null,
+      linkFrom: drag.linkFrom,
+      dropTarget: null,
     });
   }, []);
 
@@ -170,29 +235,8 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
         return;
       }
       const rect = body.getBoundingClientRect();
-      // 0 at the threshold, full speed at the edge - and no faster past it.
-      const speed = (distance: number) =>
-        Math.ceil(Math.min(1, 1 - distance / EDGE_THRESHOLD) * MAX_SCROLL_SPEED);
-      let vx = 0;
-      let vy = 0;
-
-      const fromLeft = clientX - rect.left;
-      const fromRight = rect.right - clientX;
-      if (fromLeft < EDGE_THRESHOLD) {
-        vx = -speed(fromLeft);
-      } else if (fromRight < EDGE_THRESHOLD) {
-        vx = speed(fromRight);
-      }
-
-      if (allowVertical) {
-        const fromTop = clientY - rect.top;
-        const fromBottom = rect.bottom - clientY;
-        if (fromTop < EDGE_THRESHOLD) {
-          vy = -speed(fromTop);
-        } else if (fromBottom < EDGE_THRESHOLD) {
-          vy = speed(fromBottom);
-        }
-      }
+      const vx = edgeScrollSpeed(clientX - rect.left, rect.right - clientX);
+      const vy = allowVertical ? edgeScrollSpeed(clientY - rect.top, rect.bottom - clientY) : 0;
 
       scrollVec.current = { x: vx, y: vy };
       if ((vx !== 0 || vy !== 0) && rafRef.current === null) {
@@ -241,107 +285,138 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     [recompute, updateAutoScroll]
   );
 
-  // Callbacks fire here, never inside a state updater - React StrictMode invokes updaters
-  // twice, which would double-fire onTaskUpdate/onLinkCreate for a single drag.
-  const commit = useCallback((drag: DragRef) => {
-    const {
-      tasks,
-      commitTasks,
-      columnWidth,
-      onTaskUpdate,
-      onLinkCreate,
-      autoSchedule,
-      isNonWorkingDay,
-      announce,
-      labels,
-      bodyRef,
-    } = optsRef.current;
-
-    if (drag.type === 'link') {
-      const toTaskId = taskIdAt(drag.lastClientX, drag.lastClientY);
-      if (!toTaskId || toTaskId === drag.taskId) {
+  const createLink = useCallback(
+    (
+      source: { taskId: string; from: GanttLinkEnd },
+      target: { taskId: string; end: GanttLinkEnd },
+      via: GanttChange['source']
+    ) => {
+      const options = optsRef.current;
+      const { tasks, commitTasks, onLinkCreate, announce, labels } = options;
+      const from = tasks.find((t) => t.id === source.taskId);
+      const to = tasks.find((t) => t.id === target.taskId);
+      if (!from || !to) {
         return;
       }
-      if (wouldCreateCycle(tasks, drag.taskId, toTaskId)) {
+      if (wouldCreateCycle(tasks, from.id, to.id)) {
         announce?.(labels.linkCycle);
         return;
       }
-      const target = tasks.find((task) => task.id === toTaskId);
-      const deps = target?.dependencies ?? [];
-      // Already linked (any type): nothing changes, so nothing is emitted.
-      if (!target || deps.some((dep) => normalizeDependency(dep).taskId === drag.taskId)) {
+      const type: GanttDependencyType = `${source.from === 'start' ? 'S' : 'F'}${target.end === 'start' ? 'S' : 'F'}`;
+      const deps = to.dependencies ?? [];
+      // Already linked this way: nothing changes, so nothing is emitted.
+      const exists = deps.some((dep) => {
+        const normalized = normalizeDependency(dep);
+        return normalized.taskId === from.id && normalized.type === type;
+      });
+      if (exists || !options.canLink(from, to, type)) {
+        announce?.(labels.linkRefused ?? '');
         return;
       }
-      const from = tasks.find((t) => t.id === drag.taskId);
-      if (!from || !optsRef.current.canLink(from, target)) {
-        return;
-      }
-      const accepted = commitTasks(
-        tasks.map((task) =>
-          task === target ? { ...task, dependencies: [...deps, drag.taskId] } : task
-        ),
-        { type: 'link-create', source: 'pointer', taskId: toTaskId }
+      const dependency = type === 'FS' ? from.id : { taskId: from.id, type };
+      const next = tasks.map((task) =>
+        task === to ? { ...task, dependencies: [...deps, dependency] } : task
       );
+      const accepted = commitTasks(cascade(next, to.id, options), {
+        type: 'link-create',
+        source: via,
+        taskId: to.id,
+      });
       if (accepted) {
-        onLinkCreate?.(drag.taskId, toTaskId);
+        onLinkCreate?.(from.id, to.id, type);
+        announce?.(labels.linkCreated?.(from.label, to.label, type) ?? '');
+      } else {
+        announce?.(labels.linkRefused ?? '');
       }
-      return;
-    }
+    },
+    []
+  );
 
-    const body = bodyRef.current;
-    const deltaX =
-      drag.lastClientX - drag.startClientX + (body ? body.scrollLeft - drag.startScrollLeft : 0);
-    const days = Math.round(snapToGrid(deltaX, columnWidth) / columnWidth);
-    if (days === 0) {
-      return;
-    }
-
-    const dragged = tasks.find((t) => t.id === drag.taskId);
-    // Milestones have no length: resize is a no-op (TaskBar hides the handles too).
-    if (!dragged || (dragged.type === 'milestone' && drag.type !== 'move')) {
-      return;
-    }
-
-    const dragType = drag.type;
-    const shifted = shiftTask(dragged, dragType, days, isNonWorkingDay);
-    // Clamped to the same schedule (a one-day task can't shrink): nothing to emit or cascade.
-    if (shifted.startDate === dragged.startDate && shifted.duration === dragged.duration) {
-      return;
-    }
-    let next = tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task));
-
-    // Cascade successors so their dependencies still hold.
-    if (autoSchedule) {
-      next = applyAutoSchedule(
-        next,
-        drag.taskId,
+  // Callbacks fire here, never inside a state updater - React StrictMode invokes updaters
+  // twice, which would double-fire onTaskUpdate/onLinkCreate for a single drag.
+  const commit = useCallback(
+    (drag: DragRef) => {
+      const {
+        tasks,
+        commitTasks,
+        columnWidth,
+        onTaskUpdate,
         isNonWorkingDay,
-        autoSchedule === true ? 'all' : autoSchedule
+        unit,
+        snap,
+        announce,
+        labels,
+        bodyRef,
+      } = optsRef.current;
+
+      if (drag.type === 'link') {
+        const target = linkTargetAt(drag.lastClientX, drag.lastClientY);
+        if (target && target.taskId !== drag.taskId) {
+          createLink({ taskId: drag.taskId, from: drag.linkFrom }, target, 'pointer');
+        }
+        return;
+      }
+
+      const body = bodyRef.current;
+      const deltaX =
+        drag.lastClientX - drag.startClientX + (body ? body.scrollLeft - drag.startScrollLeft : 0);
+      const days = snapDelta(deltaX, columnWidth, snap);
+      if (days === 0) {
+        return;
+      }
+
+      const dragged = tasks.find((t) => t.id === drag.taskId);
+      // Milestones have no length: resize is a no-op (TaskBar hides the handles too).
+      if (!dragged || (dragged.type === 'milestone' && drag.type !== 'move')) {
+        return;
+      }
+
+      const dragType = drag.type;
+      const shifted = shiftTask(dragged, dragType, days, isNonWorkingDay, unit, snap);
+      // Clamped to the same schedule (a one-day task can't shrink): nothing to emit or cascade.
+      if (shifted.startDate === dragged.startDate && shifted.duration === dragged.duration) {
+        return;
+      }
+      const next = cascade(
+        tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task)),
+        drag.taskId,
+        optsRef.current
       );
-    }
 
-    const changed = commitTasks(next, {
-      type: dragType === 'move' ? 'move' : 'resize',
-      source: 'pointer',
-      taskId: drag.taskId,
-    });
+      const changed = commitTasks(next, {
+        type: dragType === 'move' ? 'move' : 'resize',
+        source: 'pointer',
+        taskId: drag.taskId,
+      });
 
-    const updated = next.find((t) => t.id === drag.taskId);
-    if (changed && updated) {
-      onTaskUpdate?.(updated);
-      announce?.(labels.taskUpdated(updated));
-    }
-  }, []);
+      const updated = next.find((t) => t.id === drag.taskId);
+      if (changed && updated) {
+        onTaskUpdate?.(updated);
+        announce?.(labels.taskUpdated(updated, unit));
+      }
+    },
+    [createLink]
+  );
 
   const handlePointerUp = useCallback((e: PointerEvent) => {
     if (e.pointerId === dragRef.current?.pointerId) {
       endDragRef.current(true);
     }
   }, []);
+  // The OS/browser took the gesture over (touch scrolling, alerts): the user never released
+  // the bar there, so nothing is committed.
+  const handlePointerCancel = useCallback((e: PointerEvent) => {
+    if (e.pointerId === dragRef.current?.pointerId) {
+      endDragRef.current(false);
+    }
+  }, []);
   // Escape cancels the drag: the bar snaps back and nothing is committed.
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === 'Escape') {
-      endDragRef.current(false);
+      if (keyboardLinkRef.current) {
+        optsRef.current.announce?.(optsRef.current.labels.linkCancelled ?? '');
+      }
+      endDragRef.current(false, true);
     }
   }, []);
 
@@ -352,29 +427,32 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     }
     document.removeEventListener('pointermove', handlePointerMove);
     document.removeEventListener('pointerup', handlePointerUp);
-    document.removeEventListener('pointercancel', handlePointerUp);
+    document.removeEventListener('pointercancel', handlePointerCancel);
     document.removeEventListener('keydown', handleKeyDown);
     stopAutoScroll();
     document.body.style.userSelect = '';
     document.body.style.cursor = '';
-  }, [handlePointerMove, handlePointerUp, handleKeyDown, stopAutoScroll]);
+  }, [handlePointerMove, handlePointerUp, handlePointerCancel, handleKeyDown, stopAutoScroll]);
 
   const endDrag = useCallback(
-    (commitDrag: boolean) => {
+    (commitDrag: boolean, stillPressed = false) => {
       const drag = dragRef.current;
       detach();
       // Release the drag before `commit`: a consumer callback that throws there must not leave
       // it owned, or no later drag could start.
       dragRef.current = null;
+      keyboardLinkRef.current = null;
       setState(null);
 
       if (drag && drag.moved) {
-        if (commitDrag) {
+        if (!stillPressed) {
           // Swallow the click that follows a real drag (see didDrag).
           requestAnimationFrame(() => {
             didDragRef.current = false;
           });
-          commit(drag);
+          if (commitDrag) {
+            commit(drag);
+          }
         } else {
           // Cancelled by Escape: the pointer is still down, so swallow the click that
           // follows the eventual pointerup instead.
@@ -397,7 +475,12 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
   endDragRef.current = endDrag;
 
   const startDrag = useCallback(
-    (type: GanttDragType, taskId: string, event: React.PointerEvent) => {
+    (
+      type: GanttDragType,
+      taskId: string,
+      event: React.PointerEvent,
+      linkFrom: GanttLinkEnd = 'end'
+    ) => {
       // Only the primary button drags; middle/right bubble up (browser autoscroll, context menu).
       if (event.button) {
         return;
@@ -407,10 +490,15 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       if (dragRef.current) {
         return;
       }
+      // The pointer takes over from a link started with the keyboard.
+      if (keyboardLinkRef.current) {
+        endDragRef.current(false);
+      }
       const body = optsRef.current.bodyRef.current;
       dragRef.current = {
         type,
         taskId,
+        linkFrom,
         pointerId: event.pointerId,
         startClientX: event.clientX,
         startClientY: event.clientY,
@@ -437,28 +525,42 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
       }
       document.addEventListener('pointermove', handlePointerMove);
       document.addEventListener('pointerup', handlePointerUp);
-      // pointercancel: the OS/browser can take the gesture over (touch scrolling, alerts) -
-      // treat it like pointerup so cursors/listeners/auto-scroll never stay stuck.
-      document.addEventListener('pointercancel', handlePointerUp);
+      document.addEventListener('pointercancel', handlePointerCancel);
       document.addEventListener('keydown', handleKeyDown);
     },
-    [handlePointerMove, handlePointerUp, handleKeyDown, recompute]
+    [handlePointerMove, handlePointerUp, handlePointerCancel, handleKeyDown, recompute]
   );
 
   // An armed touch drag must stop the browser from panning. The listener has to exist before
   // the gesture starts: iOS Safari ignores preventDefault from one added after touchstart.
+  // The browser's long-press menu would cancel the drag too.
   useEffect(() => {
     const content = optsRef.current.contentRef.current;
     if (!content) {
       return undefined;
     }
-    const blockPan = (e: TouchEvent) => {
+    const keepGesture = (e: Event) => {
       if (dragRef.current?.moved) {
         e.preventDefault();
       }
     };
-    content.addEventListener('touchmove', blockPan, { passive: false });
-    return () => content.removeEventListener('touchmove', blockPan);
+    // Selected text under the bar would be dragged instead of it, and the browser then reports no
+    // release. In Safari a press on a bar starts a selection, so the next press would hit it.
+    const keepSelection = (e: Event) => {
+      if (dragRef.current) {
+        e.preventDefault();
+      }
+    };
+    content.addEventListener('touchmove', keepGesture, { passive: false });
+    content.addEventListener('contextmenu', keepGesture);
+    document.addEventListener('selectstart', keepSelection);
+    document.addEventListener('dragstart', keepSelection);
+    return () => {
+      content.removeEventListener('touchmove', keepGesture);
+      content.removeEventListener('contextmenu', keepGesture);
+      document.removeEventListener('selectstart', keepSelection);
+      document.removeEventListener('dragstart', keepSelection);
+    };
   }, []);
 
   const didDrag = useCallback(() => didDragRef.current, []);
@@ -467,17 +569,57 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
   // otherwise they leak and keep firing setState on a dead component.
   useEffect(
     () => () => {
-      if (dragRef.current) {
+      if (dragRef.current || keyboardLinkRef.current) {
         dragRef.current = null;
+        keyboardLinkRef.current = null;
         detach();
       }
     },
     [detach]
   );
 
-  const nudge = useCallback((taskId: string, action: 'move' | 'resize', days: number) => {
-    const { tasks, commitTasks, onTaskUpdate, autoSchedule, isNonWorkingDay, announce, labels } =
+  const startLink = useCallback(
+    (taskId: string, from: GanttLinkEnd) => {
+      const { tasks, announce, labels } = optsRef.current;
+      const task = tasks.find((t) => t.id === taskId);
+      if (!task || dragRef.current) {
+        return;
+      }
+      keyboardLinkRef.current = { taskId, from };
+      setState({
+        type: 'link',
+        taskId,
+        deltaX: 0,
+        linkCursor: null,
+        linkFrom: from,
+        dropTarget: null,
+      });
+      document.addEventListener('keydown', handleKeyDown);
+      announce?.(labels.linkStarted?.(task.label, from) ?? '');
+    },
+    [handleKeyDown]
+  );
+
+  const completeLink = useCallback(
+    (taskId: string, end: GanttLinkEnd) => {
+      const source = keyboardLinkRef.current;
+      if (!source) {
+        return;
+      }
+      endDragRef.current(false);
+      if (source.taskId === taskId) {
+        optsRef.current.announce?.(optsRef.current.labels.linkCancelled ?? '');
+        return;
+      }
+      createLink(source, { taskId, end }, 'keyboard');
+    },
+    [createLink]
+  );
+
+  const nudge = useCallback((taskId: string, action: 'move' | 'resize', direction: 1 | -1) => {
+    const { tasks, commitTasks, onTaskUpdate, isNonWorkingDay, unit, snap, announce, labels } =
       optsRef.current;
+    const days = direction * snap;
     const dragged = tasks.find((t) => t.id === taskId);
     // Milestones have no length: resize is a no-op (TaskBar ignores Shift+Arrow too).
     if (!dragged || (action === 'resize' && dragged.type === 'milestone')) {
@@ -487,29 +629,28 @@ export function useGanttDrag(options: UseGanttDragOptions): UseGanttDragReturn {
     // would land on Saturday and add no working day.
     const shifted =
       action === 'move'
-        ? shiftTask(dragged, 'move', days, isNonWorkingDay)
-        : { startDate: dragged.startDate, duration: Math.max(1, dragged.duration + days) };
+        ? shiftTask(dragged, 'move', days, isNonWorkingDay, unit, snap)
+        : {
+            startDate: dragged.startDate,
+            duration: Math.max(Math.min(snap, dragged.duration || snap), dragged.duration + days),
+          };
     // Clamped to the same schedule (a one-day task can't shrink): nothing to emit.
     if (shifted.startDate === dragged.startDate && shifted.duration === dragged.duration) {
       return;
     }
-    let next = tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task));
-    if (autoSchedule) {
-      next = applyAutoSchedule(
-        next,
-        taskId,
-        isNonWorkingDay,
-        autoSchedule === true ? 'all' : autoSchedule
-      );
-    }
+    const next = cascade(
+      tasks.map((task) => (task === dragged ? { ...task, ...shifted } : task)),
+      taskId,
+      optsRef.current
+    );
     const changed = commitTasks(next, { type: action, source: 'keyboard', taskId });
 
     const updated = next.find((t) => t.id === taskId);
     if (changed && updated) {
       onTaskUpdate?.(updated);
-      announce?.(labels.taskUpdated(updated));
+      announce?.(labels.taskUpdated(updated, unit));
     }
   }, []);
 
-  return { state, startDrag, didDrag, nudge };
+  return { state, startDrag, startLink, completeLink, didDrag, nudge };
 }

@@ -499,7 +499,7 @@ describe('link cycle guard', () => {
     pointer(document, 'pointerup', 300);
     delete (document as any).elementFromPoint;
 
-    expect(onLinkCreate).toHaveBeenCalledWith('1', '3');
+    expect(onLinkCreate).toHaveBeenCalledWith('1', '3', 'FS');
     expect(onTasksChange.mock.calls[0][1]).toEqual({
       taskId: '3',
       type: 'link-create',
@@ -796,6 +796,48 @@ describe('interaction extras', () => {
     expect(onTaskUpdate).not.toHaveBeenCalled();
   });
 
+  it('pointercancel drops the drag without committing, and the next click still works', async () => {
+    const onTaskUpdate = jest.fn();
+    const onTaskClick = jest.fn();
+    const { container } = render(
+      <Gantt tasks={mockTasks} onTaskUpdate={onTaskUpdate} onTaskClick={onTaskClick} />
+    );
+    const bar = container.querySelector('[data-task-id="1"]')!;
+    pointer(bar, 'pointerdown', 100);
+    pointer(document, 'pointermove', 180);
+    pointer(document, 'pointercancel', 180, undefined, 2); // another finger
+    expect(bar).toHaveAttribute('data-dragging');
+    pointer(document, 'pointercancel', 180);
+    expect(bar).not.toHaveAttribute('data-dragging');
+    expect(onTaskUpdate).not.toHaveBeenCalled();
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    fireEvent.click(bar);
+    expect(onTaskClick).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['', 'nope', '0202-02-02'])(
+    'a task dated "%s" keeps its row but draws no bar, arrow or baseline',
+    (startDate) => {
+      const { container } = render(
+        <Gantt
+          tasks={[
+            { ...mockTasks[0], startDate, baseline: { startDate, duration: 2 } },
+            mockTasks[1],
+          ]}
+          markers={[{ date: 'nope' }]}
+          scrollTo={{ taskId: '1' }}
+          showTitle
+        />
+      );
+      expect(container.querySelectorAll('[class*="taskListRow"]')).toHaveLength(2);
+      expect(container.querySelector('[data-task-id="1"]')).toBeNull();
+      expect(container.querySelector('[data-task-id="2"]')).toHaveStyle({ left: '280px' });
+      expect(container.querySelector('[class*="dependencyLine"]')).toBeNull();
+      expect(container.querySelector('[class*="marker"]')).toBeNull();
+      expect(container.querySelector('[class*="baselineBar"]')).toBeNull();
+    }
+  );
+
   it('drag auto-scroll never exceeds its top speed, even far past the edge', () => {
     const frames: FrameRequestCallback[] = [];
     const raf = jest.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
@@ -900,6 +942,27 @@ describe('interaction extras', () => {
       fireEvent.wheel(body, { deltaY: 100 });
     });
     expect(onColumnWidthChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('a trackpad pinch zooms in proportion to its small deltas, a wheel notch by 10%', () => {
+    const onColumnWidthChange = jest.fn();
+    const { container } = render(
+      <Gantt tasks={mockTasks} columnWidth={40} onColumnWidthChange={onColumnWidthChange} />
+    );
+    const body = container.querySelector('[class*="timelineBody"]')!;
+    const width = () => onColumnWidthChange.mock.lastCall?.[0];
+    fireEvent.wheel(body, { deltaY: -1, ctrlKey: true });
+    expect(onColumnWidthChange).not.toHaveBeenCalled(); // under a pixel, but not lost
+    for (let i = 1; i < 15; i++) {
+      fireEvent.wheel(body, { deltaY: -1, ctrlKey: true });
+    }
+    // exp(15 / 100) * 40 = 46.5, give or take the rounding of each step
+    expect(width()).toBeGreaterThanOrEqual(45);
+    expect(width()).toBeLessThanOrEqual(48);
+
+    const before = width();
+    fireEvent.wheel(body, { deltaY: 3, deltaMode: 1, ctrlKey: true }); // one notch in Firefox
+    expect(width()).toBe(Math.round(before / 1.1));
   });
 
   it('scrollTo positions the timeline', () => {
@@ -1398,7 +1461,7 @@ describe('dependency arrows during a drag', () => {
     at(document, 'pointerup', 188);
     delete (document as any).elementFromPoint;
 
-    expect(onLinkCreate).toHaveBeenCalledWith('1', '3');
+    expect(onLinkCreate).toHaveBeenCalledWith('1', '3', 'FS');
   });
 });
 
@@ -1464,7 +1527,7 @@ describe('typed dependencies', () => {
     expect(onTasksChange.mock.calls[0][0][1].dependencies).toEqual([{ taskId: 'A', type: 'FF' }]);
   });
 
-  it('dragging a link onto an already linked pair changes nothing and emits nothing', () => {
+  it('repeating a link of the same type changes nothing and emits nothing', () => {
     const onTasksChange = jest.fn();
     const onLinkCreate = jest.fn();
     const { container } = render(
@@ -1474,7 +1537,7 @@ describe('typed dependencies', () => {
     const target = container.querySelector('[data-task-id="B"]')!;
 
     (document as any).elementFromPoint = () => target;
-    pointer(source.querySelector('[class*="linkConnector"]')!, 'pointerdown', 100);
+    pointer(source.querySelector('[data-link-end="start"]')!, 'pointerdown', 100);
     pointer(document, 'pointermove', 300);
     pointer(document, 'pointerup', 300);
     delete (document as any).elementFromPoint;
@@ -1482,6 +1545,241 @@ describe('typed dependencies', () => {
     expect(onTasksChange).not.toHaveBeenCalled();
     expect(onLinkCreate).not.toHaveBeenCalled();
     expect(container.querySelectorAll(visibleLine)).toHaveLength(1);
+  });
+});
+
+describe('creating links of every type', () => {
+  const tasks: GanttTask[] = [
+    { id: 'A', label: 'A', startDate: '2026-02-02', duration: 5, progress: 0 },
+    { id: 'B', label: 'B', startDate: '2026-02-02', duration: 3, progress: 0 },
+    {
+      id: 'C',
+      label: 'C',
+      startDate: '2026-02-05',
+      duration: 2,
+      progress: 0,
+      dependencies: ['B'],
+    },
+  ];
+  const bar = (container: HTMLElement, id: string) =>
+    container.querySelector(`[data-task-id="${id}"]`)!;
+  const end = (container: HTMLElement, id: string, side: 'start' | 'end') =>
+    bar(container, id).querySelector(`[data-link-end="${side}"]`)!;
+  const dragLink = (from: Element, to: () => Element) => {
+    // jsdom has no elementFromPoint; read lazily, as bars may render connectors during the drag.
+    (document as any).elementFromPoint = () => to();
+    pointer(from, 'pointerdown', 100);
+    pointer(document, 'pointermove', 300);
+    pointer(document, 'pointerup', 300);
+    delete (document as any).elementFromPoint;
+  };
+
+  it.each([
+    ['end', 'start', 'FS', 'A'],
+    ['start', 'start', 'SS', { taskId: 'A', type: 'SS' }],
+    ['end', 'end', 'FF', { taskId: 'A', type: 'FF' }],
+    ['start', 'end', 'SF', { taskId: 'A', type: 'SF' }],
+  ] as const)('%s to %s creates %s', (from, to, type, dependency) => {
+    const onLinkCreate = jest.fn();
+    const canCreateLink = jest.fn(() => true);
+    const onTasksChange = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={tasks}
+        onLinkCreate={onLinkCreate}
+        canCreateLink={canCreateLink}
+        onTasksChange={onTasksChange}
+      />
+    );
+    dragLink(end(container, 'A', from), () => end(container, 'B', to));
+    expect(onLinkCreate).toHaveBeenCalledWith('A', 'B', type);
+    expect(canCreateLink).toHaveBeenCalledWith(tasks[0], tasks[1], type);
+    expect(onTasksChange.mock.calls[0][0][1].dependencies).toEqual([dependency]);
+  });
+
+  it('dropping on the bar itself ties the link to its start', () => {
+    const onLinkCreate = jest.fn();
+    const { container } = render(<Gantt defaultTasks={tasks} onLinkCreate={onLinkCreate} />);
+    dragLink(end(container, 'A', 'start'), () => bar(container, 'B'));
+    expect(onLinkCreate).toHaveBeenCalledWith('A', 'B', 'SS');
+  });
+
+  it('a pair can be tied by several types, and a cycle is refused for each of them', () => {
+    const onTasksChange = jest.fn();
+    const { container } = render(<Gantt defaultTasks={tasks} onTasksChange={onTasksChange} />);
+    dragLink(end(container, 'B', 'end'), () => end(container, 'C', 'end'));
+    expect(onTasksChange.mock.lastCall[0][2].dependencies).toEqual([
+      'B',
+      { taskId: 'B', type: 'FF' },
+    ]);
+    (['start', 'end'] as const).forEach((from) =>
+      (['start', 'end'] as const).forEach((to) =>
+        dragLink(end(container, 'C', from), () => end(container, 'B', to))
+      )
+    );
+    expect(onTasksChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('a locked task offers both ends as drop points, but only while linking', () => {
+    const onLinkCreate = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={tasks.map((t) => (t.id === 'B' ? { ...t, locked: true } : t))}
+        onLinkCreate={onLinkCreate}
+      />
+    );
+    expect(end(container, 'B', 'end')).toBeNull();
+    (document as any).elementFromPoint = () => end(container, 'B', 'end') ?? bar(container, 'B');
+    pointer(end(container, 'A', 'end'), 'pointerdown', 100);
+    pointer(document, 'pointermove', 300);
+    pointer(document, 'pointermove', 301);
+    expect(bar(container, 'B')).toHaveAttribute('data-link-target', 'end');
+    expect(end(container, 'B', 'end')).toHaveAttribute('data-active');
+    pointer(document, 'pointerup', 301);
+    delete (document as any).elementFromPoint;
+    expect(onLinkCreate).toHaveBeenCalledWith('A', 'B', 'FF');
+    expect(end(container, 'B', 'end')).toBeNull();
+  });
+
+  it('the preview line leaves from the grabbed end', () => {
+    const { container } = render(
+      <Gantt tasks={tasks} startDate={new Date(2026, 1, 1)} columnWidth={40} />
+    );
+    (document as any).elementFromPoint = () => null;
+    const x1 = (side: 'start' | 'end') => {
+      pointer(end(container, 'A', side), 'pointerdown', 100);
+      pointer(document, 'pointermove', 300);
+      const x = container.querySelector('line[data-preview]')!.getAttribute('x1');
+      pointer(document, 'pointerup', 300);
+      return x;
+    };
+    expect(x1('start')).toBe('40');
+    expect(x1('end')).toBe('240');
+    delete (document as any).elementFromPoint;
+  });
+
+  describe('with autoSchedule', () => {
+    it('pushes the target and its successors in the same change', () => {
+      const onTasksChange = jest.fn();
+      const { container } = render(
+        <Gantt defaultTasks={tasks} autoSchedule onTasksChange={onTasksChange} />
+      );
+      dragLink(end(container, 'A', 'end'), () => bar(container, 'B'));
+      expect(onTasksChange).toHaveBeenCalledTimes(1);
+      const [next, change] = onTasksChange.mock.calls[0];
+      expect(next.map((t: GanttTask) => t.startDate)).toEqual([
+        '2026-02-02',
+        '2026-02-07',
+        '2026-02-10',
+      ]);
+      expect(change.type).toBe('link-create');
+      expect(change.updated.map((t: GanttTask) => t.id)).toEqual(['B', 'C']);
+    });
+
+    it('respects the type of the new link', () => {
+      const onTasksChange = jest.fn();
+      const { container } = render(
+        <Gantt defaultTasks={tasks} autoSchedule="successors" onTasksChange={onTasksChange} />
+      );
+      dragLink(end(container, 'A', 'end'), () => end(container, 'B', 'end'));
+      // B (3 days) has to end with A on Feb 6.
+      expect(onTasksChange.mock.calls[0][0][1].startDate).toBe('2026-02-04');
+    });
+
+    it('a rejected successor rejects the link too', () => {
+      const onTasksChange = jest.fn();
+      const onLinkCreate = jest.fn();
+      const { container } = render(
+        <Gantt
+          defaultTasks={tasks}
+          autoSchedule
+          onTasksChange={onTasksChange}
+          onLinkCreate={onLinkCreate}
+          onBeforeTaskChange={({ task }) => task.id !== 'C'}
+        />
+      );
+      dragLink(end(container, 'A', 'end'), () => bar(container, 'B'));
+      expect(onTasksChange).not.toHaveBeenCalled();
+      expect(onLinkCreate).not.toHaveBeenCalled();
+    });
+  });
+
+  it('leaves dates alone without autoSchedule', () => {
+    const onTasksChange = jest.fn();
+    const { container } = render(<Gantt defaultTasks={tasks} onTasksChange={onTasksChange} />);
+    dragLink(end(container, 'A', 'end'), () => bar(container, 'B'));
+    expect(onTasksChange.mock.calls[0][0][1].startDate).toBe('2026-02-02');
+  });
+
+  describe('from the keyboard', () => {
+    it.each([
+      [false, false, 'FS'],
+      [true, false, 'SS'],
+      [false, true, 'FF'],
+      [true, true, 'SF'],
+    ])('L (shift: %s), then Enter (shift: %s) creates %s', (shiftL, shiftEnter, type) => {
+      const onLinkCreate = jest.fn();
+      const onTaskClick = jest.fn();
+      const onTasksChange = jest.fn();
+      const { container } = render(
+        <Gantt
+          defaultTasks={tasks}
+          onLinkCreate={onLinkCreate}
+          onTaskClick={onTaskClick}
+          onTasksChange={onTasksChange}
+        />
+      );
+      const live = container.querySelector('[aria-live]')!;
+      fireEvent.keyDown(bar(container, 'A'), { key: shiftL ? 'L' : 'l', shiftKey: shiftL });
+      expect(live).toHaveTextContent(`Linking from the ${shiftL ? 'start' : 'finish'} of A`);
+      fireEvent.keyDown(bar(container, 'B'), { key: 'Enter', shiftKey: shiftEnter });
+      expect(onLinkCreate).toHaveBeenCalledWith('A', 'B', type);
+      expect(onTasksChange.mock.calls[0][1].source).toBe('keyboard');
+      expect(live).toHaveTextContent('Linked A to B');
+      expect(onTaskClick).not.toHaveBeenCalled();
+      // Linking is over: Enter opens the task again.
+      fireEvent.keyDown(bar(container, 'B'), { key: 'Enter' });
+      expect(onTaskClick).toHaveBeenCalledTimes(1);
+    });
+
+    it('Escape, or Enter on the source, cancels', () => {
+      const onLinkCreate = jest.fn();
+      const { container } = render(<Gantt defaultTasks={tasks} onLinkCreate={onLinkCreate} />);
+      const live = container.querySelector('[aria-live]')!;
+      const cancels = [
+        () => fireEvent.keyDown(document.body, { key: 'Escape' }),
+        () => fireEvent.keyDown(bar(container, 'A'), { key: 'Enter' }),
+      ];
+      cancels.forEach((cancel) => {
+        fireEvent.keyDown(bar(container, 'A'), { key: 'l' });
+        expect(bar(container, 'B')).toHaveAttribute('data-linking');
+        cancel();
+        expect(live).toHaveTextContent('Linking cancelled');
+        expect(bar(container, 'B')).not.toHaveAttribute('data-linking');
+        fireEvent.keyDown(bar(container, 'B'), { key: 'Enter' });
+      });
+      expect(onLinkCreate).not.toHaveBeenCalled();
+    });
+
+    it('announces a refused link, and L does nothing where links are off', () => {
+      const { container, rerender } = render(<Gantt tasks={tasks} canCreateLink={() => false} />);
+      fireEvent.keyDown(bar(container, 'A'), { key: 'l' });
+      fireEvent.keyDown(bar(container, 'B'), { key: 'Enter' });
+      expect(container.querySelector('[aria-live]')).toHaveTextContent('Link not created');
+      rerender(<Gantt tasks={tasks} readOnly />);
+      fireEvent.keyDown(bar(container, 'A'), { key: 'l' });
+      expect(bar(container, 'B')).not.toHaveAttribute('data-linking');
+    });
+
+    it('a pointer drag takes over from a pending keyboard link', () => {
+      const onLinkCreate = jest.fn();
+      const { container } = render(<Gantt defaultTasks={tasks} onLinkCreate={onLinkCreate} />);
+      fireEvent.keyDown(bar(container, 'A'), { key: 'l' });
+      pointer(bar(container, 'C'), 'pointerdown', 100);
+      pointer(document, 'pointerup', 100);
+      fireEvent.keyDown(bar(container, 'B'), { key: 'Enter' });
+      expect(onLinkCreate).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -1548,7 +1846,7 @@ describe('fresh task, labels, link keyboard deletion, column virtualization', ()
     expect(screen.getByText('Start')).toBeInTheDocument();
     expect(container.querySelector('[data-task-id="1"]')).toHaveAttribute(
       'aria-label',
-      'Project Planning, starts 2026-02-01, 5 day duration. Arrow keys move, Shift+Arrow resize.'
+      'Project Planning, starts 2026-02-01, 5 day duration. Arrow keys move, Shift+Arrow resize, L link.'
     );
   });
 
@@ -1961,6 +2259,48 @@ describe('editing tools', () => {
     expect(first.getAttribute('aria-label')).toContain('2026-01-31');
   });
 
+  it('undoes and redoes from the toolbar', () => {
+    function Demo({ readOnly }: { readOnly?: boolean }) {
+      const history = useGanttHistory(mockTasks);
+      return (
+        <Gantt
+          {...history.ganttProps}
+          withToolbar
+          readOnly={readOnly}
+          toolbarLabels={{ undo: 'Cofnij' }}
+        />
+      );
+    }
+    const { container, unmount } = render(<Demo />);
+    const bar = container.querySelector('[data-task-id="1"]')!;
+    const undo = screen.getByRole('button', { name: 'Cofnij' });
+    const redo = screen.getByRole('button', { name: 'Redo' });
+    expect(undo).toHaveAttribute('aria-disabled', 'true');
+    expect(redo).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.keyDown(bar, { key: 'ArrowRight' });
+    expect(bar.getAttribute('aria-label')).toContain('2026-02-02');
+    expect(undo).toHaveAttribute('aria-disabled', 'false');
+    undo.focus();
+    fireEvent.click(undo);
+    expect(bar.getAttribute('aria-label')).toContain('2026-02-01');
+    // The last step is undone, yet the button keeps focus and with it the chart's shortcuts.
+    expect(undo).toHaveAttribute('aria-disabled', 'true');
+    expect(undo).not.toBeDisabled();
+    expect(undo).toHaveFocus();
+    fireEvent.click(redo);
+    expect(bar.getAttribute('aria-label')).toContain('2026-02-02');
+    unmount();
+
+    render(<Demo readOnly />);
+    expect(screen.queryByRole('button', { name: 'Cofnij' })).toBeNull();
+  });
+
+  it('has no undo or redo buttons without a history', () => {
+    render(<Gantt tasks={mockTasks} withToolbar />);
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Redo' })).toBeNull();
+  });
+
   it('connects an external toolbar to the chart, expands search matches and switches view', () => {
     function Demo() {
       const controller = useGantt();
@@ -2239,4 +2579,529 @@ it('shortens a partial month header while preserving its full date', () => {
   expect(months[0]).toHaveTextContent(/^Feb$/);
   expect(months[0]).toHaveAttribute('title', 'February 2026');
   expect(months[1]).toHaveTextContent('March 2026');
+});
+
+describe('row reorder', () => {
+  const tasks: GanttTask[] = [
+    { id: 'a', label: 'A', startDate: '2026-02-02', duration: 3, progress: 0 },
+    { id: 'p', label: 'P', startDate: '2026-02-02', duration: 1, progress: 0 },
+    { id: 'b', label: 'B', startDate: '2026-02-02', duration: 2, progress: 0, parentId: 'p' },
+    { id: 'm', label: 'M', startDate: '2026-02-20', duration: 0, progress: 0, type: 'milestone' },
+    {
+      id: 'x',
+      label: 'X',
+      startDate: '2026-02-04',
+      duration: 2,
+      progress: 0,
+      dependencies: ['p'],
+      locked: true,
+    },
+  ];
+  const order = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll<HTMLElement>('[data-reorder-id]')).map(
+      (node) => node.dataset.reorderId
+    );
+  const handle = (container: HTMLElement, id: string) =>
+    container.querySelector<HTMLElement>(`[data-reorder-id="${id}"]`)!;
+  const indicator = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('.mantine-Gantt-dropIndicator');
+  // jsdom lays everything out at 0, so clientY is the offset in the list; rows are 44px.
+  const at = (node: Element | Document, type: string, row: number, pointerId = 1) =>
+    act(() => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { clientX: 5, clientY: row * 44, pointerId });
+      node.dispatchEvent(event);
+    });
+  const drag = (container: HTMLElement, id: string, to: number) => {
+    at(handle(container, id), 'pointerdown', order(container).indexOf(id) + 0.5);
+    at(document, 'pointermove', to);
+  };
+
+  it('is off by default and in readOnly', () => {
+    const { container, rerender } = render(<Gantt tasks={tasks} />);
+    expect(order(container)).toEqual([]);
+    rerender(<Gantt tasks={tasks} withRowReorder readOnly />);
+    expect(order(container)).toEqual([]);
+  });
+
+  it('drags a row to another place and reports one change', () => {
+    const onTasksChange = jest.fn();
+    const { container } = render(
+      <Gantt defaultTasks={tasks} withRowReorder onTasksChange={onTasksChange} />
+    );
+    drag(container, 'x', 0.1);
+    expect(indicator(container)).toHaveAttribute('data-side', 'before');
+    expect(onTasksChange).not.toHaveBeenCalled();
+    at(document, 'pointerup', 0.1);
+    expect(order(container)).toEqual(['x', 'a', 'p', 'b', 'm']);
+    expect(indicator(container)).toBeNull();
+    expect(onTasksChange).toHaveBeenCalledTimes(1);
+    const [next, change] = onTasksChange.mock.calls[0];
+    expect(next.map((t: GanttTask) => t.id)).toEqual(['x', 'a', 'p', 'b', 'm']);
+    // Only the place changed: the task object itself is untouched.
+    expect(change).toEqual({
+      type: 'reorder',
+      source: 'pointer',
+      taskId: 'x',
+      updated: [tasks[4]],
+      previous: [tasks[4]],
+    });
+    expect(next[0]).toBe(tasks[4]);
+  });
+
+  it('drags a row into a collapsed group and opens it', () => {
+    const onTasksChange = jest.fn();
+    const onToggleExpand = jest.fn();
+    const { container } = render(
+      <Gantt
+        defaultTasks={tasks}
+        withRowReorder
+        defaultExpandedIds={[]}
+        onTasksChange={onTasksChange}
+        onToggleExpand={onToggleExpand}
+      />
+    );
+    expect(order(container)).toEqual(['a', 'p', 'm', 'x']);
+    drag(container, 'a', 1.5);
+    expect(indicator(container)).toHaveAttribute('data-side', 'inside');
+    at(document, 'pointerup', 1.5);
+    expect(order(container)).toEqual(['p', 'b', 'a', 'm', 'x']);
+    expect(onToggleExpand).toHaveBeenCalledWith('p', true);
+    const { updated, previous } = onTasksChange.mock.calls[0][1];
+    expect(updated).toEqual([{ ...tasks[0], parentId: 'p' }]);
+    expect(previous).toEqual([tasks[0]]);
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('A moved, in P');
+  });
+
+  it('Escape, pointercancel and a press without movement change nothing', () => {
+    const onTasksChange = jest.fn();
+    const { container } = render(
+      <Gantt defaultTasks={tasks} withRowReorder onTasksChange={onTasksChange} />
+    );
+    drag(container, 'x', 0.1);
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(indicator(container)).toBeNull();
+    at(document, 'pointerup', 0.1);
+    drag(container, 'x', 0.1);
+    at(document, 'pointerup', 0.1, 2); // another finger
+    expect(indicator(container)).not.toBeNull();
+    at(document, 'pointercancel', 0.1);
+    at(document, 'pointerup', 0.1);
+    at(handle(container, 'x'), 'pointerdown', 4.5);
+    at(document, 'pointerup', 4.5);
+    expect(onTasksChange).not.toHaveBeenCalled();
+  });
+
+  it('refuses a milestone as a parent, a cycle, canReorderTask and onBeforeTaskChange', () => {
+    const onTasksChange = jest.fn();
+    const canReorderTask = jest.fn((_task: GanttTask, parent: GanttTask | null) => parent !== null);
+    const props = { tasks, withRowReorder: true, onTasksChange };
+    const { container, rerender } = render(<Gantt {...props} />);
+    const refused = (id: string, to: number) => {
+      drag(container, id, to);
+      expect(indicator(container)).toBeNull();
+      at(document, 'pointerup', to);
+      expect(container.querySelector('[aria-live]')).toHaveTextContent('Task not moved');
+      expect(onTasksChange).not.toHaveBeenCalled();
+    };
+    refused('a', 3.5); // into the milestone
+    const waiting = [...tasks, { ...tasks[0], id: 'w', dependencies: ['x'] }];
+    rerender(<Gantt {...props} tasks={waiting} />);
+    refused('w', 1.5); // w waits for x, x waits for p
+    rerender(<Gantt {...props} canReorderTask={canReorderTask} />);
+    refused('x', 0.1);
+    expect(canReorderTask).toHaveBeenCalledWith(tasks[4], null);
+
+    rerender(<Gantt {...props} onBeforeTaskChange={({ change }) => change.type !== 'reorder'} />);
+    drag(container, 'x', 0.1);
+    at(document, 'pointerup', 0.1);
+    expect(onTasksChange).not.toHaveBeenCalled();
+  });
+
+  it('moves with the arrow keys and keeps focus on the handle', () => {
+    const onTasksChange = jest.fn();
+    const { container } = render(
+      <Gantt defaultTasks={tasks} withRowReorder onTasksChange={onTasksChange} />
+    );
+    const press = (key: string) => {
+      fireEvent.keyDown(document.activeElement!, { key });
+      expect(document.activeElement).toBe(handle(container, 'm'));
+    };
+    handle(container, 'm').focus();
+    press('ArrowUp');
+    expect(order(container)).toEqual(['a', 'm', 'p', 'b', 'x']);
+    press('ArrowDown');
+    press('ArrowRight');
+    expect(onTasksChange.mock.lastCall[1]).toMatchObject({ type: 'reorder', source: 'keyboard' });
+    expect(onTasksChange.mock.lastCall[0].find((t: GanttTask) => t.id === 'm').parentId).toBe('p');
+    press('ArrowLeft');
+    expect(order(container)).toEqual(['a', 'p', 'b', 'm', 'x']);
+    expect(onTasksChange).toHaveBeenCalledTimes(4);
+  });
+
+  it('a new parent pushes its successors with autoSchedule, in one undoable step', () => {
+    let history: ReturnType<typeof useGanttHistory<GanttTask>>;
+    function Demo() {
+      history = useGanttHistory(tasks);
+      return <Gantt {...history.ganttProps} withRowReorder autoSchedule="successors" />;
+    }
+    const { container } = render(<Demo />);
+    // P spans B (Feb 2-3), X follows on Feb 4. With M (Feb 20) inside, X starts on Feb 21.
+    handle(container, 'm').focus();
+    fireEvent.keyDown(handle(container, 'm'), { key: 'ArrowRight' });
+    expect(history!.tasks.find((t) => t.id === 'x')!.startDate).toBe('2026-02-21');
+    act(() => history.undo());
+    expect(history!.tasks).toBe(tasks);
+    expect(order(container)).toEqual(['a', 'p', 'b', 'm', 'x']);
+  });
+});
+
+describe('deadline and slack', () => {
+  const tasks: GanttTask[] = [
+    // Feb 2-4, due Feb 3
+    {
+      id: 'a',
+      label: 'A',
+      startDate: '2026-02-02',
+      duration: 3,
+      progress: 0,
+      deadline: '2026-02-03',
+    },
+    // Feb 2-3, due Feb 5, free until Feb 5
+    {
+      id: 'b',
+      label: 'B',
+      startDate: '2026-02-02',
+      duration: 2,
+      progress: 0,
+      deadline: '2026-02-05',
+    },
+    { id: 'c', label: 'C', startDate: '2026-02-09', duration: 2, progress: 0, dependencies: ['a'] },
+  ];
+  const props = { startDate: new Date(2026, 1, 1), endDate: new Date(2026, 2, 1), columnWidth: 40 };
+  const all = (container: HTMLElement, name: string) =>
+    Array.from(container.querySelectorAll<HTMLElement>(`.mantine-Gantt-${name}`));
+
+  it('marks the end of the deadline day and the overdue task in both panes', () => {
+    const { container } = render(<Gantt tasks={tasks} {...props} />);
+    const [a, b, ...rest] = all(container, 'deadline');
+    expect(rest).toHaveLength(0);
+    expect(a).toHaveStyle({ left: '120px' });
+    expect(a).toHaveAttribute('data-overdue');
+    expect(b).toHaveStyle({ left: '200px' });
+    expect(b).not.toHaveAttribute('data-overdue');
+    expect(all(container, 'taskBar').map((n) => n.hasAttribute('data-overdue'))).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect(all(container, 'taskListRow').map((n) => n.hasAttribute('data-overdue'))).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    const bar = (id: string) => container.querySelector(`[data-task-id="${id}"]`)!;
+    expect(bar('a').getAttribute('aria-label')).toContain('Overdue, deadline Feb 3, 2026.');
+    expect(bar('b').getAttribute('aria-label')).toContain('Deadline Feb 5, 2026.');
+    expect(bar('c').getAttribute('aria-label')).not.toContain('eadline');
+  });
+
+  it('follows edits of the task and of the deadline', () => {
+    const { container, rerender } = render(<Gantt defaultTasks={tasks} {...props} />);
+    const bar = container.querySelector('[data-task-id="b"]')!;
+    [1, 2].forEach(() => fireEvent.keyDown(bar, { key: 'ArrowRight' })); // Feb 4-5
+    expect(bar).not.toHaveAttribute('data-overdue');
+    fireEvent.keyDown(bar, { key: 'ArrowRight' });
+    expect(bar).toHaveAttribute('data-overdue');
+    rerender(<Gantt key="controlled" tasks={tasks} {...props} />);
+    rerender(
+      <Gantt key="controlled" tasks={tasks.map((t) => ({ ...t, deadline: 'nope' }))} {...props} />
+    );
+    expect(all(container, 'deadline')).toHaveLength(0);
+    expect(container.querySelector('[data-overdue]')).toBeNull();
+  });
+
+  it('draws slack only with showSlack, from the end of the bar', () => {
+    const { container, rerender } = render(<Gantt tasks={tasks} {...props} />);
+    expect(all(container, 'slackBar')).toHaveLength(0);
+    rerender(<Gantt tasks={tasks} {...props} showSlack />);
+    // a is late and c ends the project: no bar. b ends on Feb 3 and may slip to Feb 5.
+    const bars = all(container, 'slackBar');
+    expect(bars).toHaveLength(1);
+    expect(bars[0]).toHaveStyle({ left: '120px', width: '80px' });
+    expect(container.querySelector('[data-task-id="b"]')!.getAttribute('aria-label')).toContain(
+      'Deadline Feb 5, 2026, 2 day slack.'
+    );
+  });
+
+  it('spans the days off with workingDays', () => {
+    const { container } = render(
+      <Gantt
+        // Friday Feb 6, then Tuesday Feb 10: Monday is free, one working day of slack.
+        tasks={[
+          { ...tasks[0], deadline: undefined, startDate: '2026-02-06', duration: 1 },
+          { ...tasks[2], startDate: '2026-02-10' },
+        ]}
+        {...props}
+        showSlack
+        workingDays
+      />
+    );
+    expect(all(container, 'slackBar')[0]).toHaveStyle({ left: '240px', width: '120px' });
+  });
+
+  it('passes isOverdue to renderers and the notes to the default tooltip', async () => {
+    const renderTaskBar = jest.fn(() => null);
+    render(<Gantt tasks={tasks} {...props} renderTaskBar={renderTaskBar} showTitle showSlack />);
+    const calls = renderTaskBar.mock.calls as unknown as [
+      { task: GanttTask; isOverdue: boolean },
+    ][];
+    expect(Object.fromEntries(calls.map(([c]) => [c.task.id, c.isOverdue]))).toEqual({
+      a: true,
+      b: false,
+      c: false,
+    });
+    fireEvent.mouseEnter(document.querySelector('[data-task-id="a"]')!);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      'Overdue, deadline Feb 3, 2026, 0 day slack'
+    );
+  });
+});
+
+describe('durationUnit="hour"', () => {
+  const tasks: GanttTask[] = [
+    { id: 'a', label: 'A', startDate: '2026-02-02T08:00', duration: 4, progress: 0 },
+    {
+      id: 'b',
+      label: 'B',
+      startDate: '2026-02-02T12:30',
+      duration: 2,
+      progress: 0,
+      dependencies: ['a'],
+    },
+    {
+      id: 'm',
+      label: 'M',
+      startDate: '2026-02-02T16:00',
+      duration: 0,
+      progress: 0,
+      type: 'milestone',
+    },
+  ];
+  const day = new Date(2026, 1, 2);
+  const props = {
+    durationUnit: 'hour',
+    startDate: day,
+    endDate: day,
+    showTodayMarker: false,
+  } as const;
+  const bar = (id: string) =>
+    document.querySelector<HTMLElement>(`.mantine-Gantt-taskBar[data-task-id="${id}"]`)!;
+  const texts = (selector: string) =>
+    Array.from(document.querySelectorAll(`.mantine-Gantt-${selector}`), (n) => n.textContent);
+
+  it('draws an hour per column', () => {
+    render(<Gantt tasks={tasks} {...props} />);
+    expect(bar('a')).toHaveStyle({ left: '320px', width: '160px' });
+    expect(bar('b')).toHaveStyle({ left: '500px', width: '80px' });
+    // Centered on 16:00
+    expect(bar('m')).toHaveStyle({ left: '620px', width: '40px' });
+    expect(texts('weekHeaderCell')).toEqual(['Mon, February 2']);
+    expect(texts('timelineHeaderCell')).toHaveLength(24);
+    expect(texts('timelineHeaderCell')[13]).toMatch(/^1\sPM$/);
+    const cells = texts('taskListCell').map((x) => x!.replace(/\s/g, ' '));
+    expect(cells.slice(4, 8)).toEqual(['A', 'Feb 2, 8:00 AM', 'Feb 2, 12:00 PM', '4h']);
+    expect(bar('a').getAttribute('aria-label')).toContain(
+      'starts 2026-02-02 08:00, 4 hour duration'
+    );
+  });
+
+  it('edits by the hour and pushes successors', () => {
+    const onTasksChange = jest.fn();
+    render(<Gantt defaultTasks={tasks} {...props} autoSchedule onTasksChange={onTasksChange} />);
+    const last = () =>
+      onTasksChange.mock.calls
+        .at(-1)![0]
+        .map((t: GanttTask) => [t.startDate.slice(11), t.duration]);
+    fireEvent.keyDown(bar('a'), { key: 'ArrowRight' });
+    expect(last()).toEqual([
+      ['09:00', 4],
+      ['13:00', 2],
+      ['16:00', 0],
+    ]);
+    fireEvent.keyDown(bar('a'), { key: 'ArrowRight', shiftKey: true });
+    expect(last()).toEqual([
+      ['09:00', 5],
+      ['14:00', 2],
+      ['16:00', 0],
+    ]);
+    expect(document.querySelector('[aria-live]')).toHaveTextContent(
+      'A 2026-02-02 09:00, 5 hour duration'
+    );
+  });
+
+  it('edits by 15 minutes with snapMinutes', () => {
+    const onTasksChange = jest.fn();
+    render(
+      <Gantt
+        defaultTasks={tasks}
+        {...props}
+        snapMinutes={15}
+        autoSchedule
+        onTasksChange={onTasksChange}
+      />
+    );
+    const last = () =>
+      onTasksChange.mock.calls
+        .at(-1)![0]
+        .slice(0, 2)
+        .map((t: GanttTask) => [t.startDate.slice(11), t.duration]);
+    fireEvent.keyDown(bar('a'), { key: 'ArrowRight', shiftKey: true });
+    // 12:15 is still before B at 12:30
+    expect(last()).toEqual([
+      ['08:00', 4.25],
+      ['12:30', 2],
+    ]);
+    expect(bar('a')).toHaveStyle({ width: '170px' });
+    // The pointer: 31px of 40 are three quarters, B waits until 13:00.
+    pointer(bar('a'), 'pointerdown', 400);
+    pointer(document, 'pointermove', 431);
+    expect(document.querySelector('.mantine-Gantt-dragLabel')!.textContent).toMatch(/8:45.*1:00/);
+    pointer(document, 'pointerup', 431);
+    expect(last()).toEqual([
+      ['08:45', 4.25],
+      ['13:00', 2],
+    ]);
+    expect(texts('taskListCell')).toContain('4.25h');
+  });
+
+  it('shades each hour by the calendar and stretches bars over it', () => {
+    const office = (d: Date) => d.getHours() < 8 || d.getHours() >= 16;
+    render(
+      <Gantt
+        tasks={[{ ...tasks[0], startDate: '2026-02-02T14:00' }]}
+        {...props}
+        endDate={new Date(2026, 1, 3)}
+        isNonWorkingDay={office}
+        workingDays
+      />
+    );
+    expect(document.querySelectorAll('.mantine-Gantt-weekendBackground')).toHaveLength(32);
+    // 14:00-16:00 and 8:00-10:00 the next day
+    expect(bar('a')).toHaveStyle({ left: '560px', width: '800px' });
+  });
+
+  it('shades part of an hour when work stops at half past', () => {
+    render(
+      <Gantt
+        tasks={[{ ...tasks[0], startDate: '2026-02-02T15:30', duration: 1 }]}
+        {...props}
+        isNonWorkingDay={(d) => d.getHours() * 60 + d.getMinutes() >= 990}
+        workingDays
+      />
+    );
+    const off = document.querySelectorAll('.mantine-Gantt-weekendBackground');
+    expect(off).toHaveLength(8);
+    expect(off[0]).toHaveStyle({ left: '660px', width: '20px' });
+    expect(bar('a')).toHaveStyle({ left: '620px', width: '40px' });
+    const shaded = document.querySelectorAll('.mantine-Gantt-timelineHeaderCell[data-weekend]');
+    expect(shaded).toHaveLength(7);
+  });
+
+  it('shows days in week and month view', () => {
+    const range = { ...props, endDate: new Date(2026, 1, 8) };
+    const { rerender } = render(<Gantt tasks={tasks} {...range} viewMode="week" />);
+    expect(texts('timelineHeaderCell')).toEqual([
+      '2 Mon',
+      '3 Tue',
+      '4 Wed',
+      '5 Thu',
+      '6 Fri',
+      '7 Sat',
+      '8 Sun',
+    ]);
+    expect(bar('a')).toHaveStyle({ left: '40px', width: '20px' });
+    rerender(<Gantt tasks={tasks} {...range} viewMode="month" />);
+    expect(texts('timelineHeaderCell')).toEqual(['2', '3', '4', '5', '6', '7', '8']);
+    expect(bar('a')).toHaveStyle({ left: '10px', width: '5px' });
+  });
+
+  it('moves the today line while the chart is open', () => {
+    jest.useFakeTimers({ now: new Date(2026, 1, 2, 9, 30) });
+    try {
+      render(<Gantt tasks={tasks} {...props} showTodayMarker />);
+      const line = () => document.querySelector('.mantine-Gantt-todayLine');
+      expect(line()).toHaveStyle({ left: '380px' });
+      act(() => {
+        jest.advanceTimersByTime(30 * 60_000);
+      });
+      expect(line()).toHaveStyle({ left: '400px' });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('uses translated units', () => {
+    render(<Gantt tasks={tasks} {...props} labels={{ hours: (n) => `${n} godz.` }} />);
+    expect(texts('taskListCell')).toContain('4 godz.');
+  });
+});
+
+describe('scroll sync', () => {
+  it('follows either pane, but an echo does not pull back the one still moving', () => {
+    const { container } = render(<Gantt tasks={mockTasks} />);
+    const list = container.querySelector('.mantine-Gantt-taskListBody')!;
+    const timeline = container.querySelector('.mantine-Gantt-timelineBody')!;
+    const scroll = (pane: Element, top: number) => {
+      pane.scrollTop = top;
+      fireEvent.scroll(pane);
+    };
+    scroll(list, 100);
+    expect(timeline.scrollTop).toBe(100);
+    // A smooth scroll went on before the timeline reported the 100 it was given.
+    list.scrollTop = 120;
+    fireEvent.scroll(timeline);
+    expect(list.scrollTop).toBe(120);
+    fireEvent.scroll(list);
+    expect(timeline.scrollTop).toBe(120);
+    fireEvent.scroll(timeline);
+
+    scroll(timeline, 60);
+    expect(list.scrollTop).toBe(60);
+    fireEvent.scroll(list);
+    // Back to a position that was an echo before: this time it is the user.
+    scroll(timeline, 120);
+    expect(list.scrollTop).toBe(120);
+  });
+});
+
+describe('browser gestures during a drag', () => {
+  // Resting a finger opens the browser's menu after about 500 ms, which cancels the pointer.
+  const opensMenu = (element: Element) => fireEvent.contextMenu(element);
+  // Selected text under the pointer would be dragged instead of the bar.
+  const dragsText = (element: Element) => fireEvent.dragStart(element);
+
+  it.each([
+    ['a bar', '.mantine-Gantt-taskBar[data-movable]'],
+    ['a reorder handle', '[data-reorder-id]'],
+    ['a progress handle', '.mantine-Gantt-progressHandle'],
+  ])('are held back on %s until the finger lifts', (_, selector) => {
+    jest.useFakeTimers();
+    const { container } = render(<Gantt tasks={mockTasks} withRowReorder withProgressDrag />);
+    const element = container.querySelector(selector)!;
+    expect(opensMenu(element)).toBe(true);
+    expect(dragsText(element)).toBe(true);
+    pointer(element, 'pointerdown', 100, 'touch');
+    act(() => {
+      jest.advanceTimersByTime(500);
+    });
+    expect(opensMenu(element)).toBe(false);
+    expect(dragsText(element)).toBe(false);
+    pointer(element, 'pointerup', 100, 'touch');
+    expect(opensMenu(element)).toBe(true);
+    expect(dragsText(element)).toBe(true);
+    jest.useRealTimers();
+  });
 });

@@ -7,6 +7,14 @@ interface History<T> {
   future: T[][];
 }
 
+/** What the toolbar's undo and redo buttons need; `useGanttHistory` returns it. */
+export interface GanttHistoryControls {
+  undo: () => void;
+  redo: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
 /** The newest `capacity` snapshots; `slice(-0)` would keep them all. */
 const trim = <T>(past: T[][], capacity: number) => (capacity ? past.slice(-capacity) : []);
 
@@ -82,15 +90,18 @@ export function useGanttHistory<T extends GanttTask>(initialTasks: T[], { limit 
     },
     [undo, redo]
   );
-  return {
-    tasks: history.tasks,
-    setTasks,
+  const controls: GanttHistoryControls = {
     undo,
     redo,
-    reset,
     canUndo: capacity > 0 && history.past.length > 0,
     canRedo: history.future.length > 0,
+  };
+  return {
+    ...controls,
+    tasks: history.tasks,
+    setTasks,
+    reset,
     onKeyDown,
-    ganttProps: { tasks: history.tasks, onTasksChange: setTasks, onKeyDown },
+    ganttProps: { tasks: history.tasks, onTasksChange: setTasks, onKeyDown, history: controls },
   };
 }

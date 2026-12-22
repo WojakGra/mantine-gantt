@@ -13,13 +13,27 @@ import {
   generateDayHeaders,
   generateWeekHeaders,
   getCriticalPath,
+  getDropTarget,
+  getDeadline,
   getEffectiveTask,
+  getOffParts,
+  getRowFinish,
+  isTimeOff,
+  calendarCells,
+  hourCells,
+  getSlack,
+  getStepTarget,
   getTaskEndDate,
   getTaskSpan,
+  isOverdue,
+  isScheduled,
   isWeekend,
+  moveTask,
+  nextWorkingTime,
   normalizeDependency,
   pixelToDate,
   shiftTask,
+  snapDelta,
   snapToGrid,
   visibleRowRange,
   wouldCreateCycle,
@@ -205,6 +219,39 @@ describe('utils', () => {
     it('allows an acyclic link', () => {
       expect(wouldCreateCycle(tasks, 'a', 'c')).toBe(false);
     });
+
+    describe('through a parent', () => {
+      const t = (id: string, over: Partial<GanttTask> = {}): GanttTask => ({
+        id,
+        label: id,
+        startDate: '2026-02-02',
+        duration: 1,
+        progress: 0,
+        ...over,
+      });
+
+      it('detects a link back to a (nested) child of the parent the source waits for', () => {
+        const tree = [
+          t('p'),
+          t('q', { parentId: 'p' }),
+          t('c', { parentId: 'q' }),
+          t('b', { dependencies: ['p'] }),
+          t('d', { dependencies: ['b'] }),
+        ];
+        expect(wouldCreateCycle(tree, 'b', 'c')).toBe(true);
+        expect(wouldCreateCycle(tree, 'd', 'c')).toBe(true);
+        expect(wouldCreateCycle(tree, 'c', 'd')).toBe(false);
+      });
+
+      it("a child's ignored dependency on its own parent does not block its siblings", () => {
+        const tree = [
+          t('p'),
+          t('a', { parentId: 'p', dependencies: ['p'] }),
+          t('c', { parentId: 'p' }),
+        ];
+        expect(wouldCreateCycle(tree, 'a', 'c')).toBe(false);
+      });
+    });
   });
 
   describe('calculateTimelineBounds', () => {
@@ -377,7 +424,7 @@ describe('utils', () => {
       expect(getCriticalPath([])).toEqual(new Set());
     });
 
-    it('excludes summary parents and ignores dependencies pointing at them', () => {
+    it('never marks a parent, but a dependency on it waits for its children', () => {
       const tasks: GanttTask[] = [
         { id: 'p', label: 'p', startDate: '2026-03-02', duration: 1, progress: 0 },
         { id: 'c', label: 'c', parentId: 'p', startDate: '2026-03-02', duration: 10, progress: 0 },
@@ -390,8 +437,43 @@ describe('utils', () => {
           dependencies: ['p'],
         },
       ];
-      // p is a parent → out of the graph; x's dep on p behaves like an unknown id.
-      expect(getCriticalPath(tasks)).toEqual(new Set(['c']));
+      expect(getCriticalPath(tasks)).toEqual(new Set(['c', 'x']));
+    });
+
+    describe('with a parent predecessor', () => {
+      const child = (id: string, duration: number, parentId = 'p', deps?: string[]) => ({
+        ...task(id, duration, deps),
+        parentId,
+      });
+
+      it('leaves slack on the children that finish before the last one', () => {
+        const tasks = [
+          task('p', 1),
+          child('q', 1),
+          child('long', 5, 'q'),
+          child('short', 2),
+          task('x', 3, ['p']),
+        ];
+        expect(getCriticalPath(tasks)).toEqual(new Set(['long', 'x']));
+      });
+
+      it('SS on a parent follows its first child, not the later ones', () => {
+        const x = { ...task('x', 20), dependencies: [{ taskId: 'p', type: 'SS' as const }] };
+        // first starts after a, second after first: only first delays x.
+        const tasks = [
+          task('a', 2),
+          task('p', 1),
+          child('first', 3, 'p', ['a']),
+          child('second', 3, 'p', ['first']),
+          x,
+        ];
+        expect(getCriticalPath(tasks)).toEqual(new Set(['a', 'first', 'x']));
+      });
+
+      it('survives a cycle that runs through the hierarchy', () => {
+        const tasks = [task('p', 1), child('c', 5, 'p', ['x']), task('x', 3, ['p'])];
+        expect(getCriticalPath(tasks)).toEqual(new Set(['c']));
+      });
     });
   });
 });
@@ -484,6 +566,94 @@ describe('buildTaskTree', () => {
       progress: 30,
       hasChildren: false,
     });
+  });
+});
+
+describe('milestones inside a parent', () => {
+  const t = (id: string, over: Partial<GanttTask> = {}): GanttTask => ({
+    id,
+    label: id,
+    startDate: '2026-03-02',
+    duration: 5,
+    progress: 0,
+    parentId: 'p',
+    ...over,
+  });
+  const milestone = t('m', { type: 'milestone', startDate: '2026-03-10', duration: 0 });
+  const parent = t('p', { parentId: undefined });
+
+  it('the envelope covers the day of a closing milestone', () => {
+    const [row] = buildTaskTree([parent, t('a'), milestone], new Set());
+    expect(row).toMatchObject({ startDate: '2026-03-02', duration: 9, span: 9 });
+  });
+
+  it('a parent holding only a milestone spans that day; the milestone stays zero-length', () => {
+    const rows = buildTaskTree([parent, milestone], new Set());
+    expect(rows.map((r) => r.span)).toEqual([1, 0]);
+  });
+});
+
+describe('tasks without a usable date', () => {
+  const t = (id: string, startDate: string, over: Partial<GanttTask> = {}): GanttTask => ({
+    id,
+    label: id,
+    startDate,
+    duration: 3,
+    progress: 0,
+    ...over,
+  });
+
+  it('isScheduled rejects empty, malformed and half-typed dates', () => {
+    expect(['', 'nope', '0202-02-02', '0002-02-02'].map((d) => isScheduled(t('a', d)))).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(isScheduled(t('a', '2026-02-02'))).toBe(true);
+    expect(isScheduled(t('a', '1812-06-24'))).toBe(true);
+  });
+
+  it('formats an invalid date as an empty string instead of throwing', () => {
+    expect(formatTaskDate('nope')).toBe('');
+  });
+
+  it('are left out of the timeline bounds', () => {
+    const valid = [t('b', '2026-02-10')];
+    const bad = [t('a', ''), t('c', '0202-02-02'), t('d', 'nope')];
+    expect(calculateTimelineBounds([...bad, ...valid])).toEqual(calculateTimelineBounds(valid));
+    expect(calculateTimelineBounds(bad)).toEqual(calculateTimelineBounds([]));
+  });
+
+  it('are left out of the envelope of their parent', () => {
+    const rows = buildTaskTree(
+      [
+        t('p', '2026-01-01'),
+        t('bad', 'nope', { parentId: 'p' }),
+        t('ok', '2026-02-10', { parentId: 'p' }),
+        t('empty', '2026-01-01'),
+        t('bad2', '', { parentId: 'empty' }),
+      ],
+      new Set()
+    );
+    expect(rows[0]).toMatchObject({ startDate: '2026-02-10', span: 3 });
+    expect(rows[1]).toMatchObject({ startDate: 'nope', span: 0 });
+    expect(rows[3]).toMatchObject({ startDate: '', span: 0 });
+  });
+
+  it('neither move nor push others in auto-scheduling, and do not hide a valid dependency', () => {
+    const tasks = [
+      t('bad', 'nope'),
+      t('a', '2026-02-10'),
+      t('b', '2026-02-10', { dependencies: ['bad', 'a'] }),
+      t('typing', '0202-02-02', { dependencies: ['a'] }),
+    ];
+    expect(applyAutoSchedule(tasks, 'a').map((x) => x.startDate)).toEqual([
+      'nope',
+      '2026-02-10',
+      '2026-02-13',
+      '0202-02-02',
+    ]);
   });
 });
 
@@ -956,5 +1126,604 @@ describe('typed dependencies', () => {
       t('c', { duration: 2, dependencies: ['a'] }),
     ];
     expect([...getCriticalPath(tasks)].sort()).toEqual(['a', 'c']);
+  });
+});
+
+describe('reordering rows', () => {
+  const t = (id: string, parentId?: string, dependencies?: string[]): GanttTask => ({
+    id,
+    label: id,
+    startDate: '2026-03-02',
+    duration: 2,
+    progress: 0,
+    ...(parentId && { parentId }),
+    ...(dependencies && { dependencies }),
+  });
+  // a, p(b, q(c, d)), e
+  const tasks = [t('a'), t('p'), t('b', 'p'), t('q', 'p'), t('c', 'q'), t('d', 'q'), t('e')];
+  const rows = buildTaskTree(tasks, new Set());
+  /** The tree as it renders: `id` per row, a dot per level. */
+  const tree = (list: GanttTask[] | null) =>
+    list &&
+    buildTaskTree(list, new Set())
+      .map((r) => '.'.repeat(r.depth) + r.task.id)
+      .join(' ');
+
+  it.each([
+    ['e', { beforeId: 'a' }, 'e a p .b .q ..c ..d'],
+    ['a', {}, 'p .b .q ..c ..d e a'],
+    ['a', { beforeId: 'e' }, 'p .b .q ..c ..d a e'],
+    ['p', { beforeId: 'a' }, 'p .b .q ..c ..d a e'],
+    ['a', { parentId: 'p', beforeId: 'q' }, 'p .b .a .q ..c ..d e'],
+    ['a', { parentId: 'q' }, 'p .b .q ..c ..d ..a e'],
+    ['a', { parentId: 'e' }, 'p .b .q ..c ..d e .a'],
+    ['q', { beforeId: 'p' }, 'a q .c .d p .b e'],
+    ['d', { parentId: 'q', beforeId: 'c' }, 'a p .b .q ..d ..c e'],
+  ])('moves %s to %j', (id, target, expected) => {
+    const next = moveTask(tasks, id, target);
+    expect(tree(next)).toBe(expected);
+    // Every other task keeps its identity.
+    expect(tasks.filter((task) => !next!.includes(task)).length).toBeLessThanOrEqual(1);
+  });
+
+  it('returns the same array when nothing moves, even if siblings are interleaved', () => {
+    expect(moveTask(tasks, 'a', { beforeId: 'p' })).toBe(tasks);
+    expect(moveTask(tasks, 'e', {})).toBe(tasks);
+    const mixed = [t('p'), t('x', 'p'), t('r'), t('y', 'p')];
+    expect(moveTask(mixed, 'x', { parentId: 'p', beforeId: 'y' })).toBe(mixed);
+    expect(moveTask(tasks, 'ghost', {})).toBe(tasks);
+  });
+
+  it('refuses the own subtree', () => {
+    expect(moveTask(tasks, 'p', { parentId: 'p' })).toBeNull();
+    expect(moveTask(tasks, 'p', { parentId: 'q' })).toBeNull();
+  });
+
+  it('refuses a parent that would wait for itself, but tolerates cycles already there', () => {
+    // x waits for p, y waits for x: neither can go into p.
+    const list = [t('p'), t('b', 'p'), t('x', undefined, ['p']), t('y', undefined, ['x'])];
+    expect(moveTask(list, 'y', { parentId: 'p' })).toBeNull();
+    // x's own dependency on p is ignored inside p, so it does not block the move.
+    expect(moveTask(list, 'x', { parentId: 'p' })).not.toBeNull();
+    // Taking the last child out makes p a leaf again, and its ignored dependency counts.
+    const dormant = [t('p', undefined, ['x']), t('b', 'p'), t('x', undefined, ['p'])];
+    expect(moveTask(dormant, 'b', {})).toBeNull();
+    const broken = [...list, t('m', undefined, ['n']), t('n', undefined, ['m'])];
+    expect(moveTask(broken, 'b', { beforeId: 'x' })).not.toBeNull();
+  });
+
+  it.each([
+    // position in rows: a0 p1 b2 q3 c4 d5 e6
+    [0.1, 'e', 'e a p .b .q ..c ..d'],
+    [-3, 'e', 'e a p .b .q ..c ..d'],
+    [0.5, 'e', 'a .e p .b .q ..c ..d'],
+    [0.9, 'e', 'a e p .b .q ..c ..d'],
+    [1.9, 'e', 'a p .e .b .q ..c ..d'], // the gap under an open parent
+    [2.9, 'e', 'a p .b .e .q ..c ..d'],
+    [5.9, 'a', 'p .b .q ..c ..d ..a e'],
+    [7, 'a', 'p .b .q ..c ..d e a'],
+    [99, 'c', 'a p .b .q ..d e c'],
+  ])('a drop at %s of %s', (position, id, expected) => {
+    const drop = getDropTarget(rows, id, position)!;
+    expect(tree(moveTask(tasks, id, drop))).toBe(expected);
+  });
+
+  it('has no drop target over the dragged row and its subtree', () => {
+    expect(getDropTarget(rows, 'p', 1.5)).toBeNull();
+    expect(getDropTarget(rows, 'p', 5.9)).toBeNull();
+    expect(getDropTarget(rows, 'p', 6.5)).not.toBeNull();
+    expect(getDropTarget([], 'p', 0)).toBeNull();
+  });
+
+  it.each([
+    ['ArrowUp', 'e', 'a e p .b .q ..c ..d'],
+    ['ArrowDown', 'a', 'p .b .q ..c ..d a e'],
+    ['ArrowDown', 'p', 'a e p .b .q ..c ..d'],
+    ['ArrowRight', 'e', 'a p .b .q ..c ..d .e'],
+    ['ArrowLeft', 'c', 'a p .b .q ..d .c e'],
+    ['ArrowLeft', 'q', 'a p .b q .c .d e'],
+  ])('%s on %s', (key, id, expected) => {
+    expect(tree(moveTask(tasks, id, getStepTarget(rows, id, key)!))).toBe(expected);
+  });
+
+  it('has no step past the ends', () => {
+    expect(getStepTarget(rows, 'a', 'ArrowUp')).toBeNull();
+    expect(getStepTarget(rows, 'a', 'ArrowLeft')).toBeNull();
+    expect(getStepTarget(rows, 'b', 'ArrowRight')).toBeNull();
+    expect(getStepTarget(rows, 'd', 'ArrowDown')).toBeNull();
+    expect(getStepTarget(rows, 'ghost', 'ArrowUp')).toBeNull();
+  });
+});
+
+describe('isOverdue', () => {
+  const row = (over: Partial<GanttTask>, calendar?: typeof isWeekend) =>
+    buildTaskTree(
+      [{ id: 'a', label: 'a', startDate: '2026-03-05', duration: 3, progress: 0, ...over }],
+      new Set(),
+      calendar
+    )[0];
+
+  it('counts the deadline day as on time', () => {
+    // Thursday Mar 5 - Saturday Mar 7
+    expect(isOverdue(row({ deadline: '2026-03-07' }))).toBe(false);
+    expect(isOverdue(row({ deadline: '2026-03-06' }))).toBe(true);
+    expect(isOverdue(row({}))).toBe(false);
+    // With working days it ends on Monday Mar 9.
+    expect(isOverdue(row({ deadline: '2026-03-08' }, isWeekend))).toBe(true);
+    expect(isOverdue(row({ deadline: '2026-03-09' }, isWeekend))).toBe(false);
+  });
+
+  it('a milestone counts by its day, whatever its duration says', () => {
+    const milestone = { type: 'milestone', deadline: '2026-03-05' } as const;
+    expect(isOverdue(row({ ...milestone, duration: 0 }))).toBe(false);
+    expect(isOverdue(row({ ...milestone, duration: 9 }))).toBe(false);
+    expect(isOverdue(row({ ...milestone, duration: 0, startDate: '2026-03-06' }))).toBe(true);
+  });
+
+  it('ignores invalid dates on either side', () => {
+    expect(isOverdue(row({ deadline: 'nope' }))).toBe(false);
+    expect(isOverdue(row({ deadline: '' }))).toBe(false);
+    expect(isOverdue(row({ deadline: '0202-01-01' }))).toBe(false);
+    expect(isOverdue(row({ deadline: '2026-03-01', startDate: '' }))).toBe(false);
+  });
+
+  it('a parent is measured by its children, and the deadline is inside the timeline', () => {
+    const base = { label: '', duration: 2, progress: 0 };
+    const tasks = [
+      { ...base, id: 'p', startDate: '2026-01-01', deadline: '2026-03-03' },
+      { ...base, id: 'c', startDate: '2026-03-03', parentId: 'p' },
+    ];
+    expect(isOverdue(buildTaskTree(tasks, new Set())[0])).toBe(true);
+    const late = [{ ...tasks[1], parentId: undefined, deadline: '2026-06-01' }];
+    expect(calculateTimelineBounds(late).end.format('YYYY-MM-DD')).toBe('2026-06-08');
+  });
+});
+
+/** Monday to Friday, 8:00-16:00. */
+const officeHours = (date: Date) => isWeekend(date) || date.getHours() < 8 || date.getHours() >= 16;
+
+/** Monday to Friday, 7:30-16:30 with a break 12:15-12:45. */
+const halfHours = (date: Date) => {
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  return isWeekend(date) || minutes < 450 || minutes >= 990 || (minutes >= 735 && minutes < 765);
+};
+
+describe('getSlack', () => {
+  const t = (
+    id: string,
+    startDate: string,
+    duration: number,
+    over: Partial<GanttTask> = {}
+  ): GanttTask => ({ id, label: id, startDate, duration, progress: 0, ...over });
+  const slack = (tasks: GanttTask[], calendar?: typeof isWeekend) =>
+    Object.fromEntries(getSlack(tasks, calendar));
+
+  it('measures gaps between the actual dates', () => {
+    // a Mar 2-3, gap of 3 days, b Mar 7-8; c alone Mar 2, project ends Mar 8.
+    const tasks = [
+      t('a', '2026-03-02', 2),
+      t('b', '2026-03-07', 2, { dependencies: ['a'] }),
+      t('c', '2026-03-02', 1),
+    ];
+    expect(slack(tasks)).toEqual({ a: 3, b: 0, c: 6 });
+    // The critical path looks at durations alone, so the gap is invisible to it.
+    expect(getCriticalPath(tasks)).toEqual(new Set(['a', 'b']));
+  });
+
+  it('counts working days', () => {
+    // Friday Mar 6, then Wednesday Mar 11: Monday and Tuesday are free.
+    const tasks = [t('a', '2026-03-06', 1), t('b', '2026-03-11', 1, { dependencies: ['a'] })];
+    expect(slack(tasks, isWeekend)).toEqual({ a: 2, b: 0 });
+    expect(slack(tasks)).toEqual({ a: 4, b: 0 });
+  });
+
+  it('a broken dependency leaves 0 and does not eat into the tasks before it', () => {
+    const tasks = [
+      t('u', '2026-03-02', 1), // Mar 2, then free until Mar 6
+      t('p', '2026-03-07', 3, { dependencies: ['u'] }), // Mar 7-9
+      t('s', '2026-03-08', 5, { dependencies: ['p'] }), // starts too early
+    ];
+    expect(slack(tasks)).toEqual({ u: 4, p: 0, s: 0 });
+  });
+
+  it('a deadline limits the task, the tasks before it and the children of a parent', () => {
+    const end = t('end', '2026-03-30', 1);
+    expect(
+      slack([
+        t('a', '2026-03-02', 1),
+        t('b', '2026-03-05', 1, { dependencies: ['a'], deadline: '2026-03-07' }),
+        end,
+      ])
+    ).toEqual({ a: 4, b: 2, end: 0 });
+    expect(
+      slack([
+        t('p', '', 1, { deadline: '2026-03-04' }),
+        t('c', '2026-03-02', 1, { parentId: 'p' }),
+        end,
+      ])
+    ).toEqual({ c: 2, end: 0 });
+    expect(slack([t('late', '2026-03-05', 3, { deadline: '2026-03-04' }), end]).late).toBe(0);
+  });
+
+  it('skips tasks without a date and survives cycles', () => {
+    expect(slack([t('a', '', 1), t('b', 'nope', 1)])).toEqual({});
+    expect(getSlack([])).toEqual(new Map());
+    const cyclic = [
+      t('a', '2026-03-02', 1, { dependencies: ['b', 'x'] }),
+      t('b', '2026-03-05', 1, { dependencies: ['a'] }),
+      t('x', '', 1),
+    ];
+    expect(slack(cyclic)).toEqual({ a: 3, b: 0 });
+  });
+
+  // The definition itself, checked against the scheduler: a task can slip by its slack without
+  // moving the project end or breaking a deadline, and not by a day more.
+  it.each([
+    ['calendar days', undefined, 'day'],
+    ['working days', isWeekend, 'day'],
+    ['hours', undefined, 'hour'],
+    ['working hours', officeHours, 'hour'],
+    ['working half hours', halfHours, 'hour'],
+  ] as const)('agrees with auto-scheduling on random projects (%s)', (_name, calendar, unit) => {
+    let seed = 7;
+    const random = (n: number) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const iso = (d: dayjs.Dayjs) => d.format(unit === 'day' ? 'YYYY-MM-DD' : 'YYYY-MM-DDTHH:mm');
+    const shift = (date: string, days: number) => {
+      const moved = addWorkingDays(dayjs(date), days, calendar, unit);
+      return iso(unit === 'hour' ? nextWorkingTime(moved, calendar) : moved);
+    };
+    // By the hour everything goes in quarters: starts, durations, lags and deadlines.
+    const step = unit === 'hour' ? 0.25 : 1;
+    let checked = 0;
+    for (let round = 0; round < 150; round++) {
+      const parents = ['p0', 'p1'].map((id) => t(id, '2026-03-02', 1));
+      const leaves = Array.from({ length: 7 }, (_, i) =>
+        t(`t${i}`, shift('2026-03-05', random(12 / step) * step), (1 + random(4 / step)) * step, {
+          // By the hour a milestone is a moment: worth mixing in.
+          ...(unit === 'hour' && random(5) === 0 ? { type: 'milestone', duration: 0 } : {}),
+          parentId: [undefined, 'p0', 'p1'][random(3)],
+          dependencies: Array.from({ length: random(3) }, () => ({
+            taskId: random(4) === 0 ? `p${random(2)}` : `t${random(7)}`,
+            type: (['FS', 'SS', 'FF', 'SF'] as const)[random(4)],
+            lag: random(4 / step) * step - 1,
+          })),
+        })
+      );
+      // Add dependencies one by one, keeping the graph acyclic, then settle the schedule.
+      let tasks: GanttTask[] = [...parents, ...leaves.map((l) => ({ ...l, dependencies: [] }))];
+      leaves.forEach((leaf) =>
+        leaf.dependencies!.forEach((dep) => {
+          const { taskId } = normalizeDependency(dep);
+          if (!wouldCreateCycle(tasks, taskId, leaf.id)) {
+            tasks = tasks.map((x) =>
+              x.id === leaf.id ? { ...x, dependencies: [...x.dependencies!, dep] } : x
+            );
+          }
+        })
+      );
+      tasks = applyAutoSchedule(tasks, 't0', calendar, 'all', unit);
+      const rowsOf = (list: GanttTask[]) => buildTaskTree(list, new Set(), calendar, unit);
+      const end = (list: GanttTask[]) =>
+        Math.max(...rowsOf(list).map((r) => getRowFinish(r, unit).valueOf()));
+      tasks = tasks.map((task) => {
+        const row = rowsOf(tasks).find((r) => r.task.id === task.id)!;
+        return random(4) === 0
+          ? { ...task, deadline: iso(getRowFinish(row, unit).add(random(5 / step) * step, unit)) }
+          : task;
+      });
+      const limit = end(tasks);
+      const breaks = (id: string, days: number) => {
+        const next = applyAutoSchedule(
+          tasks.map((x) =>
+            x.id !== id || days === 0
+              ? x
+              : {
+                  ...x,
+                  // A milestone lands where the work stops rather than where it resumes.
+                  startDate:
+                    x.duration === 0
+                      ? iso(getTaskEndDate(x.startDate, days, calendar, unit))
+                      : shift(x.startDate, days),
+                }
+          ),
+          id,
+          calendar,
+          'all',
+          unit
+        );
+        if (unit === 'day') {
+          return end(next) > limit || rowsOf(next).some((r) => isOverdue(r));
+        }
+        // Slack is working time: a milestone pushed from closing time to the next opening, which
+        // is the same moment by that measure, is not later.
+        const isLater = (time: dayjs.Dayjs, than: dayjs.Dayjs) =>
+          time.isAfter(nextWorkingTime(than, calendar));
+        return (
+          isLater(dayjs(end(next)), dayjs(limit)) ||
+          rowsOf(next).some((r) => {
+            const deadline = getDeadline(r.task, unit);
+            return deadline !== null && isLater(getRowFinish(r, unit), deadline);
+          })
+        );
+      };
+      getSlack(tasks, calendar, unit).forEach((days, id) => {
+        expect([round, id, days, breaks(id, days), breaks(id, days + step)]).toEqual([
+          round,
+          id,
+          days,
+          false,
+          true,
+        ]);
+        checked++;
+      });
+    }
+    expect(checked).toBeGreaterThan(900);
+  });
+});
+
+describe('hour scale', () => {
+  const t = (startDate: string, duration: number, over: Partial<GanttTask> = {}): GanttTask => ({
+    id: 'a',
+    label: 'a',
+    startDate,
+    duration,
+    progress: 0,
+    ...over,
+  });
+  const at = (d: dayjs.Dayjs) => d.format('YYYY-MM-DD HH:mm');
+
+  it('places times between the columns and reads them back', () => {
+    const start = dayjs('2026-02-02T06:00');
+    expect(dateToPixel('2026-02-02T09:30', start, 40, 'hour')).toBe(140);
+    expect(at(pixelToDate(141, start, 40, 'hour'))).toBe('2026-02-02 10:00');
+    // A milestone is centered on its time, not on the column after it.
+    const { left, right } = barAnchors(
+      t('2026-02-02T08:00', 0, { type: 'milestone' }),
+      start,
+      40,
+      44,
+      'hour'
+    );
+    expect((left + right) / 2).toBe(80);
+  });
+
+  it('ends when the last hour is over', () => {
+    expect(at(getTaskEndDate('2026-02-02T08:00', 8, undefined, 'hour'))).toBe('2026-02-02 16:00');
+    // Friday 14:00, four working hours: two on Friday, two on Monday.
+    expect(at(getTaskEndDate('2026-02-06T14:00', 4, officeHours, 'hour'))).toBe('2026-02-09 10:00');
+    expect(getTaskSpan('2026-02-06T14:00', 4, officeHours, 'hour')).toBe(68);
+    // Ends with the working day, not at the start of the next one.
+    expect(at(getTaskEndDate('2026-02-06T08:00', 8, officeHours, 'hour'))).toBe('2026-02-06 16:00');
+  });
+
+  it('moves and resizes by hours, keeping the minutes', () => {
+    expect(shiftTask(t('2026-02-02T09:30', 2), 'move', 3, undefined, 'hour')).toEqual({
+      startDate: '2026-02-02T12:30',
+      duration: 2,
+    });
+    expect(shiftTask(t('2026-02-02', 2), 'move', -1, undefined, 'hour').startDate).toBe(
+      '2026-02-01T23:00'
+    );
+    expect(shiftTask(t('2026-02-02T09:00', 4), 'resize-start', 1, undefined, 'hour')).toEqual({
+      startDate: '2026-02-02T10:00',
+      duration: 3,
+    });
+    // Friday 15:00 + 1 h is after work: Monday 8:00. Also from an odd minute.
+    expect(shiftTask(t('2026-02-06T15:00', 1), 'move', 1, officeHours, 'hour').startDate).toBe(
+      '2026-02-09T08:00'
+    );
+    expect(shiftTask(t('2026-02-06T15:30', 1), 'move', 1, officeHours, 'hour').startDate).toBe(
+      '2026-02-09T08:00'
+    );
+    // Stretched over the weekend only the working hours count.
+    expect(shiftTask(t('2026-02-06T14:00', 2), 'resize-end', 66, officeHours, 'hour')).toEqual({
+      startDate: '2026-02-06T14:00',
+      duration: 4,
+    });
+  });
+
+  it('counts working time to the minute', () => {
+    // Friday 15:30, 45 minutes: half an hour on Friday, the rest on Monday.
+    expect(at(getTaskEndDate('2026-02-06T15:30', 0.75, officeHours, 'hour'))).toBe(
+      '2026-02-09 08:15'
+    );
+    expect(getTaskSpan('2026-02-02T09:00', 0.25, undefined, 'hour')).toBe(0.25);
+    // A third of an hour is no exact number, its minutes are.
+    expect(at(getTaskEndDate('2026-02-02T09:00', 0.3333, undefined, 'hour'))).toBe(
+      '2026-02-02 09:20'
+    );
+  });
+
+  it('stops and resumes work on the half hour, and skips breaks', () => {
+    const end = (start: string, duration: number) =>
+      at(getTaskEndDate(start, duration, halfHours, 'hour')).slice(8);
+    expect(end('2026-02-02T08:00', 8)).toBe('02 16:30');
+    expect(end('2026-02-02T12:00', 1)).toBe('02 13:30');
+    // Friday 16:00: half an hour there, the other half on Monday from 7:30.
+    expect(end('2026-02-06T16:00', 1)).toBe('09 08:00');
+    const move = (start: string, hours: number) =>
+      shiftTask(t(start, 1), 'move', hours, halfHours, 'hour', 0.5).startDate.slice(8);
+    expect(move('2026-02-06T16:00', 0.5)).toBe('09T07:30');
+    expect(move('2026-02-09T07:30', -0.5)).toBe('06T16:00');
+    expect(move('2026-02-02T12:00', 0.5)).toBe('02T12:45');
+    // Hours that end between the half hours of the start still count to the minute.
+    expect(shiftTask(t('2026-02-02T15:00', 1), 'resize-end', 5, halfHours, 'hour').duration).toBe(
+      1.5
+    );
+  });
+
+  it('finds the non-working parts of an hour', () => {
+    const parts = (time: string) => getOffParts(dayjs(`2026-02-02T${time}`), halfHours, 'hour');
+    expect(parts('16:00')).toEqual([[0.5, 0.5]]);
+    expect(parts('07:00')).toEqual([[0, 0.5]]);
+    expect(parts('12:00')).toEqual([[0.25, 0.5]]);
+    expect([parts('09:00'), parts('20:00')]).toEqual([[], [[0, 1]]]);
+    expect(isTimeOff(dayjs('2026-02-02T16:00'), 1, halfHours)).toBe(false);
+    expect(isTimeOff(dayjs('2026-02-02T17:00'), 14, halfHours)).toBe(true);
+    expect(isTimeOff(dayjs('2026-02-02T17:00'), 15, halfHours)).toBe(false);
+  });
+
+  it('moves and resizes by 15 minutes', () => {
+    const shift = (
+      startDate: string,
+      duration: number,
+      action: 'move' | 'resize-start' | 'resize-end',
+      minutes: number,
+      snap = 15
+    ) => {
+      const next = shiftTask(
+        t(startDate, duration),
+        action,
+        minutes / 60,
+        officeHours,
+        'hour',
+        snap / 60
+      );
+      return [next.startDate.slice(5), next.duration];
+    };
+    expect(shift('2026-02-06T09:00', 1, 'move', 15)).toEqual(['02-06T09:15', 1]);
+    // Off the end of Friday, and back to its last quarter (or half) from Monday.
+    expect(shift('2026-02-06T15:45', 1, 'move', 15)).toEqual(['02-09T08:00', 1]);
+    expect(shift('2026-02-09T08:00', 1, 'move', -15)).toEqual(['02-06T15:45', 1]);
+    expect(shift('2026-02-09T08:00', 1, 'move', -30, 30)).toEqual(['02-06T15:30', 1]);
+    expect(shift('2026-02-06T09:00', 1, 'resize-end', -15)).toEqual(['02-06T09:00', 0.75]);
+    expect(shift('2026-02-06T09:00', 1, 'resize-start', -30)).toEqual(['02-06T08:30', 1.5]);
+    // Down to one step, from either side.
+    expect(shift('2026-02-06T09:00', 1, 'resize-end', -600)).toEqual(['02-06T09:00', 0.25]);
+    expect(shift('2026-02-06T09:00', 1, 'resize-start', 600)).toEqual(['02-06T09:45', 0.25]);
+    // A task shorter than the step keeps its length instead of growing.
+    expect(shift('2026-02-06T09:00', 0.25, 'resize-end', -60, 60)).toEqual(['02-06T09:00', 0.25]);
+  });
+
+  it('snaps pointer distances to steps', () => {
+    expect([24, 26, -14, 4].map((px) => snapDelta(px, 40, 0.25))).toEqual([0.5, 0.75, -0.25, 0]);
+    expect(snapDelta(60, 40, 1)).toBe(2);
+  });
+
+  it('gives up on a calendar without working hours', () => {
+    const never = () => true;
+    expect(getTaskEndDate('2026-02-02T09:00', 2, never, 'hour').isValid()).toBe(true);
+    expect(shiftTask(t('2026-02-02T09:00', 2), 'move', 1, never, 'hour').duration).toBe(2);
+  });
+
+  it('a milestone is a moment, and may stand where the work stops', () => {
+    const milestone = t('2026-02-06T16:00', 0, { type: 'milestone' });
+    expect(
+      shiftTask({ ...milestone, startDate: '2026-02-06T15:00' }, 'move', 1, officeHours, 'hour')
+        .startDate
+    ).toBe('2026-02-06T16:00');
+    const tasks = [
+      t('2026-02-06T12:00', 4, { id: 'work' }), // until 16:00
+      { ...milestone, id: 'done', startDate: '2026-02-06T09:00', dependencies: ['work'] },
+      t('2026-02-06T08:00', 1, { id: 'next', dependencies: ['done'] }),
+    ];
+    const starts = (calendar?: typeof officeHours) =>
+      applyAutoSchedule(tasks, 'work', calendar, 'all', 'hour').map((x) => x.startDate);
+    expect(starts(officeHours)).toEqual([
+      '2026-02-06T12:00',
+      '2026-02-06T16:00',
+      '2026-02-09T08:00',
+    ]);
+    // Without a calendar the next task starts at the milestone, not an hour later.
+    expect(starts()).toEqual(['2026-02-06T12:00', '2026-02-06T16:00', '2026-02-06T16:00']);
+  });
+
+  it('a parent spans its children to the minute', () => {
+    const rows = buildTaskTree(
+      [
+        t('', 1, { id: 'p' }),
+        t('2026-02-02T09:30', 2, { id: 'x', parentId: 'p' }),
+        t('2026-02-02T14:00', 1, { id: 'y', parentId: 'p' }),
+      ],
+      new Set(),
+      undefined,
+      'hour'
+    );
+    expect(rows[0]).toMatchObject({ startDate: '2026-02-02T09:30', duration: 5.5, span: 5.5 });
+  });
+
+  it('a deadline is the given time, or the end of the day without one', () => {
+    const overdue = (duration: number, deadline: string) =>
+      isOverdue(
+        buildTaskTree(
+          [t('2026-02-02T08:00', duration, { deadline })],
+          new Set(),
+          undefined,
+          'hour'
+        )[0],
+        'hour'
+      );
+    expect(overdue(8, '2026-02-02T16:00')).toBe(false);
+    expect(overdue(8, '2026-02-02T15:30')).toBe(true);
+    expect(overdue(16, '2026-02-02')).toBe(false);
+    expect(overdue(17, '2026-02-02')).toBe(true);
+    const slack = getSlack(
+      [t('2026-02-02T08:30', 2, { deadline: '2026-02-02T16:00' }), t('2026-02-04', 1, { id: 'z' })],
+      undefined,
+      'hour'
+    );
+    // 10:30 to 16:00
+    expect(slack.get('a')).toBe(5.5);
+  });
+
+  it('bounds start on full hours and cover whole days when given', () => {
+    const { start, end } = calculateTimelineBounds(
+      [t('2026-02-02T09:30', 2)],
+      undefined,
+      undefined,
+      7,
+      undefined,
+      'hour'
+    );
+    expect([at(start), at(end)]).toEqual(['2026-02-02 02:00', '2026-02-02 18:00']);
+    const day = new Date(2026, 1, 2);
+    const given = calculateTimelineBounds([], day, day, 7, undefined, 'hour');
+    expect([at(given.start), at(given.end)]).toEqual(['2026-02-02 00:00', '2026-02-02 23:00']);
+    // Monday's milestone stays inside, though the working hour before it is on Friday.
+    const milestone = [t('2026-02-09T08:00', 0, { type: 'milestone' })];
+    const bounds = calculateTimelineBounds(milestone, undefined, undefined, 7, officeHours, 'hour');
+    expect(at(bounds.end)).toBe('2026-02-09 15:00');
+  });
+
+  it('splits the header into calendar cells and evenly labelled hours', () => {
+    const start = dayjs('2026-02-02T22:00');
+    const cells = calendarCells(start, start.add(29, 'hour'), 'day', 'hour');
+    expect(cells.map((c) => c.columns)).toEqual([2, 24, 4]);
+    const labels = (first: number, width: number) =>
+      hourCells(start, first, 12, width).map((c) => [c.date.hour(), c.columns]);
+    expect(labels(8, 40)).toEqual([
+      [6, 1],
+      [7, 1],
+      [8, 1],
+      [9, 1],
+    ]);
+    // Every third hour from midnight, wherever the visible range starts.
+    expect(labels(0, 14)).toEqual([
+      [22, 2],
+      [0, 3],
+      [3, 3],
+      [6, 3],
+      [9, 1],
+    ]);
+    expect(labels(3, 14)).toEqual([
+      [1, 2],
+      [3, 3],
+      [6, 3],
+      [9, 1],
+    ]);
+  });
+
+  // Runs in every zone; only means something where clocks change (CI is UTC).
+  it('keeps the axis continuous when clocks change', () => {
+    for (const day of ['2026-03-08', '2026-03-29', '2026-10-25', '2026-11-01']) {
+      const start = dayjs(day);
+      const hours = start.add(1, 'day').diff(start, 'hour');
+      expect(calendarCells(start, start.add(47, 'hour'), 'day', 'hour')[0].columns).toBe(hours);
+      expect(dateToPixel(start.add(1, 'day'), start, 10, 'hour')).toBe(hours * 10);
+      expect(hourCells(start, 0, hours, 40)).toHaveLength(hours);
+    }
   });
 });

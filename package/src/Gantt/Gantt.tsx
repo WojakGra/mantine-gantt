@@ -1,5 +1,13 @@
 import dayjs from 'dayjs';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from 'react';
 import {
   Box,
   createVarsResolver,
@@ -23,30 +31,41 @@ import type {
   GanttChange,
   GanttColumn,
   GanttDependencyType,
+  GanttDurationUnit,
   GanttFactory,
   GanttProps,
   GanttTask,
 } from './types';
 import { useGantt } from './use-gantt';
 import { useGanttDrag } from './use-gantt-drag';
+import { useRowReorder } from './use-row-reorder';
 import {
+  addWorkingDays,
   barAnchors,
   buildTaskTree,
   calculateTimelineBounds,
   dateToPixel,
   durationToPixels,
+  formatTaskDate,
   getCriticalPath,
+  getDeadline,
   getEffectiveTask,
+  getRowFinish,
+  getSlack,
+  getTaskEndDate,
   getTaskSpan,
+  hasTime,
+  isOverdue,
+  isScheduled,
   isWeekend,
   normalizeDependency,
   visibleRowRange,
 } from './utils';
 import classes from './Gantt.module.css';
 
-// Right-side room kept ahead of the dragged bar; the END grows dynamically by this much
+// Right-side room (in columns) kept ahead of the dragged bar; the END grows dynamically by this much
 // so dragging into the future is effectively unbounded.
-const DRAG_BUFFER_DAYS = 30;
+const DRAG_BUFFER_COLUMNS = 30;
 
 // A mouse pan grabs the pointer only after moving this far, so a click stays a click.
 const PAN_CAPTURE_DISTANCE = 3;
@@ -59,6 +78,13 @@ const UNMEASURED_VIEWPORT_HEIGHT = 1200;
 
 // Horizontal scroll is tracked in steps of this many px, so a pan re-renders only now and then.
 const SCROLL_LEFT_STEP = 200;
+
+// How many times narrower than `columnWidth` a column is in each view, and its least width. A week
+// of hours has 168 columns, so there the overviews shrink them more.
+const VIEW_SCALE = {
+  day: { day: [1, 1], week: [2, 14], month: [6, 7] },
+  hour: { day: [1, 1], week: [8, 2], month: [32, 0.5] },
+} as const;
 
 // Day columns kept rendered on each side of the visible ones.
 const DAY_OVERSCAN_PX = 400;
@@ -73,13 +99,18 @@ const FLEX_COLUMN_WIDTH = 200;
 const FLEX_COLUMN_MIN_WIDTH = 100;
 
 /** Panel width the columns need, giving each flexible (width-less) column `flexWidth`. */
-function columnsWidth(columns: GanttColumn[] = defaultColumns, flexWidth: number) {
+function columnsWidth(columns: GanttColumn[], flexWidth: number) {
   return columns.reduce((sum, col) => sum + (col.width ?? flexWidth), 0);
 }
 
 /** Auto-sized when `taskListWidth` is omitted; an explicit value is clamped so the fixed
  *  columns never overflow the panel onto the timeline. */
-function resolveTaskListWidth(taskListWidth: number | undefined, columns?: GanttColumn[]) {
+function resolveTaskListWidth(
+  taskListWidth: number | undefined,
+  columnsProp: GanttColumn[] | undefined,
+  unit: GanttDurationUnit = 'day'
+) {
+  const columns = columnsProp ?? defaultColumns[unit];
   return taskListWidth === undefined
     ? columnsWidth(columns, FLEX_COLUMN_WIDTH)
     : Math.max(taskListWidth, columnsWidth(columns, FLEX_COLUMN_MIN_WIDTH));
@@ -103,7 +134,15 @@ const defaultProps: Partial<GanttProps> = {
 const varsResolver = createVarsResolver<GanttFactory>(
   (
     theme,
-    { columnWidth, rowHeight, taskListWidth, columns, criticalPathColor, resizableTaskList }
+    {
+      columnWidth,
+      rowHeight,
+      taskListWidth,
+      columns,
+      criticalPathColor,
+      resizableTaskList,
+      durationUnit,
+    }
   ) => ({
     root: {
       // Same ≥1px floor as effectiveColumnWidth: the day header cells and the day-line mask
@@ -111,7 +150,7 @@ const varsResolver = createVarsResolver<GanttFactory>(
       '--gantt-column-width': `${Math.max(columnWidth ?? 40, 1)}px`,
       '--gantt-row-height': `${rowHeight}px`,
       '--gantt-header-height': '50px',
-      '--gantt-task-list-width': `${resizableTaskList && taskListWidth !== undefined ? Math.max(100, taskListWidth) : resolveTaskListWidth(taskListWidth, columns)}px`,
+      '--gantt-task-list-width': `${resizableTaskList && taskListWidth !== undefined ? Math.max(100, taskListWidth) : resolveTaskListWidth(taskListWidth, columns, durationUnit)}px`,
       '--gantt-critical-color': getThemeColor(criticalPathColor, theme),
     },
   })
@@ -141,6 +180,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     onLinkCreate,
     onLinkDelete,
     withLinkDelete,
+    durationUnit: unit = 'day',
+    snapMinutes = 60,
     columnWidth = 40,
     rowHeight = 44,
     taskListWidth,
@@ -159,6 +200,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     highlightCriticalPath,
     criticalPathColor,
     showBaselines,
+    showSlack,
     defaultExpandedIds,
     onToggleExpand,
     scrollTo,
@@ -167,6 +209,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     onSelectedTaskIdChange,
     controller: controllerProp,
     withToolbar,
+    history,
     toolbarLabels,
     onViewModeChange,
     resizableColumns,
@@ -178,6 +221,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     withProgressDrag = false,
     progressStep = 1,
     withLinkCreate = true,
+    withRowReorder = false,
+    canReorderTask,
     withZoom = true,
     withPan = true,
     highlightHoveredRow = true,
@@ -214,8 +259,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   const listWidth = resizableTaskList
     ? (panelPreview ??
       panelWidth ??
-      Math.max(100, taskListWidth ?? resolveTaskListWidth(undefined, columns)))
-    : resolveTaskListWidth(taskListWidth, columns);
+      Math.max(100, taskListWidth ?? resolveTaskListWidth(undefined, columns, unit)))
+    : resolveTaskListWidth(taskListWidth, columns, unit);
   const [selectedTaskId, setSelectedId] = useUncontrolled<string | null>({
     value: selectedIdProp,
     finalValue: null,
@@ -232,7 +277,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   }, [columnWidth]);
   useEffect(() => setFit(null), [viewMode]);
   const baseColumnWidth = zoomWidth ?? columnWidth;
-  const scale = viewMode === 'month' ? 6 : viewMode === 'week' ? 2 : 1;
+  const [scale, minColumnWidth] = VIEW_SCALE[unit][viewMode];
   const fitting = fit?.viewMode === viewMode && fit.base === baseColumnWidth;
 
   const getStyles = useStyles<GanttFactory>({
@@ -259,32 +304,32 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     [classNames, styles, unstyled, vars, attributes, theme]
   );
 
+  // One step of an edit, in columns.
+  const snap = unit === 'hour' ? snapMinutes / 60 : 1;
+
   // Calculate effective column width based on viewMode
   // Week view: narrower columns to show more days
   // Month view: even narrower to show more time range
-  const effectiveColumnWidth = useMemo(() => {
-    if (fitting) {
-      return baseColumnWidth / scale;
-    }
-    switch (viewMode) {
-      case 'month':
-        return Math.max(baseColumnWidth / 6, 7); // Each day is 1/6th, min 7px
-      case 'week':
-        return Math.max(baseColumnWidth / 2, 14); // Each day is 1/2nd, min 14px
-      case 'day':
-      default:
-        // Clamp to ≥1 so columnWidth={0} can't produce division-by-zero (deltaX / width).
-        return Math.max(baseColumnWidth, 1);
-    }
-  }, [viewMode, baseColumnWidth, fitting, scale]);
+  // The minimum also keeps columnWidth={0} from producing division-by-zero (deltaX / width).
+  const effectiveColumnWidth = fitting
+    ? baseColumnWidth / scale
+    : Math.max(baseColumnWidth / scale, minColumnWidth);
 
-  // At overview scales, group labels instead of squeezing one cell per day.
+  // At overview scales, group labels instead of squeezing one cell per day. Hours go by the scale
+  // alone: a zoomed-in week has room for them.
+  const dayWidth = effectiveColumnWidth * (unit === 'hour' ? 24 : 1);
   const headerMode =
-    fitting && effectiveColumnWidth < 5
-      ? 'month'
-      : fitting && viewMode === 'day' && effectiveColumnWidth < 20
-        ? 'week'
-        : viewMode;
+    unit === 'hour' && effectiveColumnWidth >= 8
+      ? 'hour'
+      : (fitting || unit === 'hour') && dayWidth < 5
+        ? 'month'
+        : unit === 'hour'
+          ? dayWidth < 20
+            ? 'week'
+            : 'day'
+          : fitting && viewMode === 'day' && dayWidth < 20
+            ? 'week'
+            : viewMode;
 
   const labels = useMemo(() => ({ ...defaultLabels, ...labelsProp }), [labelsProp]);
 
@@ -302,17 +347,19 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   // useUncontrolled hands out a new setter every render; memoized children need stable callbacks.
   const setTasks = useCallbackRef(
     (next: GanttTask[], operation: Omit<GanttChange, 'updated' | 'previous'>) => {
-      // All built-in edits preserve input order and share unchanged task objects.
+      // All built-in edits share unchanged task objects, and all but a reorder keep their order.
+      const byId = operation.type === 'reorder' ? new Map(tasks.map((t) => [t.id, t])) : null;
       const updated: GanttTask[] = [];
       const previous: GanttTask[] = [];
       next.forEach((task, index) => {
-        const before = tasks[index];
+        const before = byId ? byId.get(task.id)! : tasks[index];
         if (
-          before !== task &&
-          (task.startDate !== before.startDate ||
-            task.duration !== before.duration ||
-            task.progress !== before.progress ||
-            task.dependencies !== before.dependencies)
+          (byId && task.id === operation.taskId) ||
+          (before !== task &&
+            (task.startDate !== before.startDate ||
+              task.duration !== before.duration ||
+              task.progress !== before.progress ||
+              task.dependencies !== before.dependencies))
         ) {
           previous.push(before);
           updated.push(task);
@@ -415,8 +462,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   // Visible rows in render order; parents carry their computed envelope schedule.
   // Recomputed only when tasks settle (drag commits) or collapse toggles.
   const rows = useMemo(
-    () => buildTaskTree(tasks, collapsedIds, calendar),
-    [tasks, collapsedIds, calendar]
+    () => buildTaskTree(tasks, collapsedIds, calendar, unit),
+    [tasks, collapsedIds, calendar, unit]
   );
 
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -444,6 +491,10 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   const criticalIds = useMemo(
     () => (highlightCriticalPath ? getCriticalPath(tasks) : EMPTY_CRITICAL),
     [highlightCriticalPath, tasks]
+  );
+  const slack = useMemo(
+    () => (showSlack ? getSlack(tasks, calendar, unit) : null),
+    [showSlack, tasks, calendar, unit]
   );
   // Screen-reader announcement for drag/keyboard commits.
   const [announcement, setAnnouncement] = useState('');
@@ -481,8 +532,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   const drag = useGanttDrag({
     tasks,
     commitTasks: setTasks,
-    canLink: (from, to) =>
-      !readOnly && withLinkCreate && !from.locked && canCreateLink?.(from, to) !== false,
+    canLink: (from, to, type) =>
+      !readOnly && withLinkCreate && !from.locked && canCreateLink?.(from, to, type) !== false,
     columnWidth: effectiveColumnWidth,
     bodyRef: timelineBodyRef,
     contentRef: timelineContentRef,
@@ -490,10 +541,29 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     onLinkCreate,
     autoSchedule,
     isNonWorkingDay: calendar,
+    unit,
+    snap,
     announce: setAnnouncement,
     labels,
   });
   const active = drag.state;
+
+  const reorder = useRowReorder({
+    tasks,
+    rows,
+    rowHeight,
+    bodyRef: taskListBodyRef,
+    commitTasks: setTasks,
+    canReorder: (task, parent) =>
+      !readOnly && withRowReorder && canReorderTask?.(task, parent) !== false,
+    expand: (id) => setExpanded([id], true),
+    autoSchedule,
+    isNonWorkingDay: calendar,
+    unit,
+    announce: setAnnouncement,
+    labels,
+  });
+  const reorderable = withRowReorder && !readOnly;
 
   // Clicking a rendered dependency line deletes the link: the target's `dependencies`
   // loses the source id, mirroring how onLinkCreate adds it. Only the clicked type goes -
@@ -534,8 +604,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
 
   // Calculate timeline bounds
   const calculatedBounds = useMemo(
-    () => calculateTimelineBounds(tasks, startDate, endDate, undefined, calendar),
-    [tasks, startDate, endDate, calendar]
+    () => calculateTimelineBounds(tasks, startDate, endDate, undefined, calendar, unit),
+    [tasks, startDate, endDate, calendar, unit]
   );
 
   // Freeze bounds while dragging so the axis doesn't reflow under the cursor. The origin
@@ -551,34 +621,34 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     if (!task) {
       return calculatedBounds;
     }
-    const startDay = dayjs(task.startDate).diff(calculatedBounds.start, 'day');
-    const barEndDay =
-      startDay +
-      getTaskSpan(task.startDate, task.duration, calendar) +
+    const startColumn = dayjs(task.startDate).diff(calculatedBounds.start, unit);
+    const endColumn =
+      startColumn +
+      Math.ceil(getTaskSpan(task.startDate, task.duration, calendar, unit)) +
       Math.round(active.deltaX / effectiveColumnWidth);
-    const needed = calculatedBounds.start.add(barEndDay + DRAG_BUFFER_DAYS, 'day');
+    const needed = calculatedBounds.start.add(endColumn + DRAG_BUFFER_COLUMNS, unit);
     if (!needed.isAfter(calculatedBounds.end)) {
       return calculatedBounds;
     }
     return { start: calculatedBounds.start, end: needed };
-  }, [calculatedBounds, active, tasks, effectiveColumnWidth, calendar]);
+  }, [calculatedBounds, active, tasks, effectiveColumnWidth, calendar, unit]);
 
   // Calculate total timeline width, extended to at least fill the visible viewport so
   // there is no empty area to the right of the last column.
   const fillDays =
     effectiveColumnWidth > 0 ? Math.ceil(viewport.width / effectiveColumnWidth - 1e-9) : 0;
-  const totalDays = Math.max(bounds.end.diff(bounds.start, 'day') + 1, fillDays);
+  const totalDays = Math.max(bounds.end.diff(bounds.start, unit) + 1, fillDays);
   // Memoized: the header and grid key their column generation on this object's identity.
   const displayEnd = useMemo(
-    () => bounds.start.add(totalDays - 1, 'day'),
-    [bounds.start, totalDays]
+    () => bounds.start.add(totalDays - 1, unit),
+    [bounds.start, totalDays, unit]
   );
   const timelineWidth = totalDays * effectiveColumnWidth;
 
-  // Column virtualization for the per-day nodes (day header cells, non-working shading), which
-  // only day view renders. Unmeasured (first render, jsdom): everything.
+  // Column virtualization for the per-column nodes (header cells, non-working shading), rendered
+  // only while columns are wide enough to be told apart. Unmeasured (first render, jsdom): everything.
   const [firstDay, lastDay] =
-    headerMode === 'day' && viewport.width > 0
+    headerMode === unit && viewport.width > 0
       ? [
           Math.max(0, Math.floor((scrollLeft - DAY_OVERSCAN_PX) / effectiveColumnWidth)),
           Math.min(
@@ -604,16 +674,29 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   );
   const visibleRows = useMemo(() => rows.slice(firstRow, lastRow), [rows, firstRow, lastRow]);
 
-  // Sync scroll between task list and timeline. Assigning an unchanged scrollTop fires no
-  // scroll event, so the two handlers can't echo back and forth.
+  // Sync scroll between task list and timeline. The pane written to reports its own scroll event a
+  // frame later, when the other one may have moved on: a smooth wheel scroll or the momentum in
+  // Firefox and Safari. Writing that old position back would stop it, so the echo is recognized.
+  const scrollEchoRef = useRef<{ pane: HTMLElement; top: number } | null>(null);
+  const syncScrollTop = useCallback((from: HTMLElement, to: HTMLElement | null) => {
+    const echo = scrollEchoRef.current;
+    if (echo?.pane === from) {
+      scrollEchoRef.current = null;
+      if (echo.top === from.scrollTop) {
+        return;
+      }
+    }
+    if (to && to.scrollTop !== from.scrollTop) {
+      to.scrollTop = from.scrollTop;
+      scrollEchoRef.current = { pane: to, top: to.scrollTop };
+    }
+  }, []);
   const handleTimelineScroll = useCallback(() => {
     const body = timelineBodyRef.current;
     if (!body) {
       return;
     }
-    if (taskListBodyRef.current) {
-      taskListBodyRef.current.scrollTop = body.scrollTop;
-    }
+    syncScrollTop(body, taskListBodyRef.current);
     // Sync horizontal scroll with header
     if (timelineHeaderRef.current) {
       timelineHeaderRef.current.scrollLeft = body.scrollLeft;
@@ -623,13 +706,13 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     // row, so a sub-row (or purely horizontal) scroll must not commit.
     setScrollTop(Math.floor(body.scrollTop / rowHeight) * rowHeight);
     setScrollLeft(Math.floor(body.scrollLeft / SCROLL_LEFT_STEP) * SCROLL_LEFT_STEP);
-  }, [rowHeight]);
+  }, [rowHeight, syncScrollTop]);
 
   const handleTaskListScroll = useCallback(() => {
-    if (taskListBodyRef.current && timelineBodyRef.current) {
-      timelineBodyRef.current.scrollTop = taskListBodyRef.current.scrollTop;
+    if (taskListBodyRef.current) {
+      syncScrollTop(taskListBodyRef.current, timelineBodyRef.current);
     }
-  }, []);
+  }, [syncScrollTop]);
 
   // Measure the timeline body so the grid can be widened to fill the viewport, and the root
   // to tell whether the task list still leaves room for a usable timeline. Layout effect: the
@@ -664,9 +747,12 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   // Ctrl+wheel zooms the day column width around the cursor. Native listener because React's
   // wheel handler is passive and cannot preventDefault the browser's page zoom.
   const zoomAnchorRef = useRef(0);
+  // Wheel zoom not applied yet: the column width is whole pixels, and one event of a trackpad
+  // pinch is usually worth less than that.
+  const pendingZoomRef = useRef(1);
   const zoom = useCallbackRef((factor: number) => {
     if (!withZoom) {
-      return;
+      return false;
     }
     // Stay on the fitted scale when it falls below the usual mode minimum.
     const next = fitting
@@ -675,9 +761,13 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
           Math.max(Math.min(scale, baseColumnWidth), baseColumnWidth * factor)
         )
       : Math.min(200, Math.max(8, Math.round(baseColumnWidth * factor)));
+    if (next === baseColumnWidth) {
+      return false;
+    }
     setFit(fitting ? { base: next, viewMode } : null);
     setZoomWidth(next);
     onColumnWidthChange?.(next);
+    return true;
   });
   useEffect(() => {
     const body = timelineBodyRef.current;
@@ -689,8 +779,17 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
         return;
       }
       e.preventDefault();
-      zoomAnchorRef.current = e.clientX - body.getBoundingClientRect().left;
-      zoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+      // A mouse wheel notch is ~100px (3 lines in Firefox) and zooms by the 10% cap; a pinch
+      // sends many small deltas and zooms in proportion to them.
+      const delta = e.deltaMode ? e.deltaY * 33 : e.deltaY;
+      pendingZoomRef.current = Math.min(
+        1.1,
+        Math.max(1 / 1.1, pendingZoomRef.current * Math.exp(-delta / 100))
+      );
+      if (zoom(pendingZoomRef.current)) {
+        pendingZoomRef.current = 1;
+        zoomAnchorRef.current = e.clientX - body.getBoundingClientRect().left;
+      }
     };
     body.addEventListener('wheel', onWheel, { passive: false });
     return () => body.removeEventListener('wheel', onWheel);
@@ -747,8 +846,11 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     if (pendingScroll.current !== null) {
       pendingScroll.current = rowIndex === -1 ? null : rows[rowIndex].task.id;
     }
-    // One column of context to the left of the target.
-    body.scrollLeft = dateToPixel(date, bounds.start, effectiveColumnWidth) - effectiveColumnWidth;
+    // One column of context to the left of the target. A task without a usable date has none.
+    if (rowIndex === -1 || isScheduled(rows[rowIndex])) {
+      body.scrollLeft =
+        dateToPixel(date, bounds.start, effectiveColumnWidth, unit) - effectiveColumnWidth;
+    }
     if (rowIndex >= 0) {
       // `body.clientHeight`, not `viewport.height`: on mount this render still holds the
       // unmeasured state (0).
@@ -856,7 +958,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
       if (!body?.clientWidth) {
         return;
       }
-      const days = Math.max(1, calculatedBounds.end.diff(calculatedBounds.start, 'day') + 1);
+      const days = Math.max(1, calculatedBounds.end.diff(calculatedBounds.start, unit) + 1);
       const width = body.clientWidth / days;
       const base = width * scale;
       zoomAnchorRef.current = 0;
@@ -983,8 +1085,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
   const prevStartRef = useRef(bounds.start);
   useLayoutEffect(() => {
     const prev = prevStartRef.current;
-    if (!prev.isSame(bounds.start, 'day')) {
-      const deltaDays = bounds.start.diff(prev, 'day');
+    if (!prev.isSame(bounds.start, unit)) {
+      const deltaDays = bounds.start.diff(prev, unit);
       const px = -deltaDays * effectiveColumnWidth;
       if (timelineBodyRef.current) {
         timelineBodyRef.current.scrollLeft += px;
@@ -1008,22 +1110,39 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
     }
     // Anchor on the drawn bar: its calendar span, not its duration.
     const src = { ...getEffectiveTask(rows[srcIndex]), duration: rows[srcIndex].span };
-    const x1 = barAnchors(src, bounds.start, effectiveColumnWidth, rowHeight).right;
+    const x1 = barAnchors(src, bounds.start, effectiveColumnWidth, rowHeight, unit)[
+      active.linkFrom === 'start' ? 'left' : 'right'
+    ];
     const y1 = srcIndex * rowHeight + rowHeight / 2;
     return { x1, y1, x2: active.linkCursor.x, y2: active.linkCursor.y };
-  }, [active, rows, bounds.start, effectiveColumnWidth, rowHeight]);
+  }, [active, rows, bounds.start, effectiveColumnWidth, rowHeight, unit]);
+
+  // On an hour scale the line moves while the chart is open.
+  const [, tick] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (unit !== 'hour' || !showTodayMarker) {
+      return undefined;
+    }
+    const id = setInterval(tick, 60_000);
+    return () => clearInterval(id);
+  }, [unit, showTodayMarker]);
 
   // Calculate today line position
   const today = dayjs();
-  const todayPosition = dateToPixel(today, bounds.start, effectiveColumnWidth);
-  // Day granularity: `today` carries a time of day, the bounds are midnights.
+  const todayPosition = dateToPixel(today, bounds.start, effectiveColumnWidth, unit);
+  // Whole columns: `today` carries a time of day, the bounds are where columns start.
   const showTodayLine =
-    showTodayMarker && !today.isBefore(bounds.start, 'day') && !today.isAfter(displayEnd, 'day');
+    showTodayMarker && !today.isBefore(bounds.start, unit) && !today.isAfter(displayEnd, unit);
 
   return (
     <Box ref={mergedRootRef} {...getStyles('root')} {...others}>
       {withToolbar && (
-        <GanttToolbar controller={controller} labels={toolbarLabels} {...getStyles('toolbar')} />
+        <GanttToolbar
+          controller={controller}
+          history={readOnly ? undefined : history}
+          labels={toolbarLabels}
+          {...getStyles('toolbar')}
+        />
       )}
       <div {...getStyles('panes')}>
         {/* Left Pane - Task List */}
@@ -1034,6 +1153,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
           onColumnResize={onColumnResize}
           hoveredId={highlightHoveredRow ? hoveredId : null}
           onHover={hover}
+          unit={unit}
           columns={columns}
           locale={locale}
           labels={labels}
@@ -1047,6 +1167,9 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
           selectedTaskId={selectedTaskId}
           collapsed={listCollapsed}
           onToggleCollapsed={toggleListCollapsed}
+          onReorderStart={reorderable ? reorder.startReorder : undefined}
+          onReorderStep={reorderable ? reorder.stepReorder : undefined}
+          reorderState={reorder.state}
         />
 
         {resizableTaskList && !listCollapsed && (
@@ -1076,8 +1199,9 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
               getStyles={stableGetStyles}
               totalWidth={timelineWidth}
               viewMode={headerMode}
+              unit={unit}
               weekStart={weekStart}
-              today={today.format('YYYY-MM-DD')}
+              today={today.format(unit === 'hour' ? 'YYYY-MM-DDTHH:00' : 'YYYY-MM-DD')}
               locale={locale}
               labels={labels}
               isNonWorkingDay={isNonWorkingDay}
@@ -1107,6 +1231,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
                 rowHeight={rowHeight}
                 getStyles={stableGetStyles}
                 viewMode={headerMode}
+                unit={unit}
                 weekStart={weekStart}
                 isNonWorkingDay={isNonWorkingDay}
                 firstDay={firstDay}
@@ -1120,7 +1245,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
 
               {markers?.map((marker, index) => {
                 const date = dayjs(marker.date);
-                if (date.isBefore(bounds.start) || date.isAfter(displayEnd)) {
+                if (!date.isValid() || date.isBefore(bounds.start) || date.isAfter(displayEnd)) {
                   return null;
                 }
                 return (
@@ -1129,7 +1254,7 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
                     key={index}
                     {...getStyles('marker', {
                       style: {
-                        left: dateToPixel(date, bounds.start, effectiveColumnWidth),
+                        left: dateToPixel(date, bounds.start, effectiveColumnWidth, unit),
                         ['--marker-color' as string]: getThemeColor(
                           marker.color ?? 'orange',
                           theme
@@ -1151,6 +1276,25 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
                 const isLocked = readOnly || task.locked;
                 const editable = !isLocked && !row.hasChildren;
                 const movable = editable && withTaskDrag && canMoveTask?.(task) !== false;
+                const linkable = editable && withLinkCreate;
+                const overdue = isOverdue(row, unit);
+                const deadline = getDeadline(task, unit);
+                const slackDays = slack?.get(task.id);
+                const finish = getRowFinish(row, unit);
+                const notes = [
+                  deadline &&
+                    labels.deadline?.(
+                      formatTaskDate(
+                        task.deadline!,
+                        locale,
+                        unit === 'hour' && hasTime(task.deadline!) ? 'hour' : 'day'
+                      ),
+                      overdue
+                    ),
+                  slackDays !== undefined && labels.slack?.(slackDays, unit),
+                ]
+                  .filter(Boolean)
+                  .join(', ');
                 const resizable =
                   editable &&
                   task.type !== 'milestone' &&
@@ -1168,69 +1312,123 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
                     data-first={index === Math.floor(scrollTop / rowHeight) || undefined}
                     title={showTitle && !renderTaskTooltip ? task.label : undefined}
                   >
-                    <TaskBar
-                      task={task}
-                      movable={movable}
-                      resizable={resizable}
-                      linkable={editable && withLinkCreate}
-                      progressStep={Math.min(100, Math.max(1, Math.round(progressStep) || 1))}
-                      changeProgress={
-                        editable &&
-                        withProgressDrag &&
-                        task.type !== 'milestone' &&
-                        canChangeProgress?.(task) !== false
-                          ? changeProgress
-                          : undefined
-                      }
-                      startDate={bounds.start}
-                      columnWidth={effectiveColumnWidth}
-                      getStyles={stableGetStyles}
-                      span={row.span}
-                      isNonWorkingDay={calendar}
-                      isSummary={row.hasChildren}
-                      isLocked={isLocked}
-                      isDragging={active?.taskId === task.id && active.type !== 'link'}
-                      isLinkTarget={active?.type === 'link' && active.dropTargetId === task.id}
-                      dragType={active?.taskId === task.id ? active.type : null}
-                      dragDeltaX={active?.taskId === task.id ? active.deltaX : 0}
-                      startDrag={drag.startDrag}
-                      didDrag={drag.didDrag}
-                      nudge={drag.nudge}
-                      locale={locale}
-                      labels={labels}
-                      ariaLabel={labels.taskBar(
-                        task,
-                        row.hasChildren
-                          ? 'summary'
-                          : task.type === 'milestone'
-                            ? 'milestone'
-                            : 'task',
-                        movable || resizable,
-                        { movable, resizable }
-                      )}
-                      onTaskClick={handleTaskClick}
-                      isCritical={criticalIds.has(task.id)}
-                      isSelected={task.id === selectedTaskId}
-                      renderTaskBar={renderTaskBar}
-                      renderTaskTooltip={renderTaskTooltip}
-                      showTooltip={showTitle}
-                      showDragLabel={showDragLabel}
-                    />
+                    {isScheduled(row) && (
+                      <TaskBar
+                        task={task}
+                        movable={movable}
+                        resizable={resizable}
+                        linkable={linkable}
+                        progressStep={Math.min(100, Math.max(1, Math.round(progressStep) || 1))}
+                        changeProgress={
+                          editable &&
+                          withProgressDrag &&
+                          task.type !== 'milestone' &&
+                          canChangeProgress?.(task) !== false
+                            ? changeProgress
+                            : undefined
+                        }
+                        startDate={bounds.start}
+                        columnWidth={effectiveColumnWidth}
+                        getStyles={stableGetStyles}
+                        span={row.span}
+                        isNonWorkingDay={calendar}
+                        unit={unit}
+                        snap={snap}
+                        isSummary={row.hasChildren}
+                        isLocked={isLocked}
+                        isDragging={active?.taskId === task.id && active.type !== 'link'}
+                        isLinking={active?.type === 'link'}
+                        linkTargetEnd={
+                          active?.dropTarget?.taskId === task.id ? active.dropTarget.end : null
+                        }
+                        dragType={active?.taskId === task.id ? active.type : null}
+                        dragDeltaX={active?.taskId === task.id ? active.deltaX : 0}
+                        startDrag={drag.startDrag}
+                        startLink={drag.startLink}
+                        completeLink={drag.completeLink}
+                        didDrag={drag.didDrag}
+                        nudge={drag.nudge}
+                        locale={locale}
+                        labels={labels}
+                        notes={notes}
+                        isOverdue={overdue}
+                        ariaLabel={`${labels.taskBar(
+                          task,
+                          row.hasChildren
+                            ? 'summary'
+                            : task.type === 'milestone'
+                              ? 'milestone'
+                              : 'task',
+                          movable || resizable,
+                          { movable, resizable, linkable },
+                          unit
+                        )}${notes && ` ${notes}.`}`}
+                        onTaskClick={handleTaskClick}
+                        isCritical={criticalIds.has(task.id)}
+                        isSelected={task.id === selectedTaskId}
+                        renderTaskBar={renderTaskBar}
+                        renderTaskTooltip={renderTaskTooltip}
+                        showTooltip={showTitle}
+                        showDragLabel={showDragLabel}
+                      />
+                    )}
 
-                    {showBaselines && task.baseline && (
+                    {!!slackDays && (
+                      <div
+                        {...getStyles('slackBar', {
+                          style: {
+                            left: dateToPixel(finish, bounds.start, effectiveColumnWidth, unit),
+                            // Slack is in working days; the bar covers the days off in between.
+                            width: dateToPixel(
+                              addWorkingDays(
+                                getTaskEndDate(
+                                  task.startDate,
+                                  task.type === 'milestone' ? 0 : task.duration,
+                                  calendar,
+                                  unit
+                                ),
+                                slackDays,
+                                calendar,
+                                unit
+                              ).add(unit === 'day' ? 1 : 0, 'day'),
+                              finish,
+                              effectiveColumnWidth,
+                              unit
+                            ),
+                          },
+                        })}
+                      />
+                    )}
+
+                    {deadline &&
+                      deadline.isAfter(bounds.start) &&
+                      !deadline.isAfter(displayEnd.add(1, unit)) && (
+                        <div
+                          {...getStyles('deadline', {
+                            style: {
+                              left: dateToPixel(deadline, bounds.start, effectiveColumnWidth, unit),
+                            },
+                          })}
+                          data-overdue={overdue || undefined}
+                        />
+                      )}
+
+                    {showBaselines && task.baseline && isScheduled(task.baseline) && (
                       <div
                         {...getStyles('baselineBar', {
                           style: {
                             left: dateToPixel(
                               task.baseline.startDate,
                               bounds.start,
-                              effectiveColumnWidth
+                              effectiveColumnWidth,
+                              unit
                             ),
                             width: durationToPixels(
                               getTaskSpan(
                                 task.baseline.startDate,
                                 task.baseline.duration,
-                                calendar
+                                calendar,
+                                unit
                               ),
                               effectiveColumnWidth
                             ),
@@ -1247,6 +1445,8 @@ export const Gantt = genericFactory<GanttFactory>((_props) => {
               <DependencyLinks
                 rows={rows}
                 startDate={bounds.start}
+                unit={unit}
+                snap={snap}
                 columnWidth={effectiveColumnWidth}
                 rowHeight={rowHeight}
                 getStyles={stableGetStyles}

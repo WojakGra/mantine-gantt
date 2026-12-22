@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { Gantt, useGanttHistory, type GanttTask } from 'mantine-gantt';
-import { Button, Group, Stack, Text } from '@mantine/core';
+import { Stack, Text } from '@mantine/core';
 import { MantineDemo } from '@mantinex/demo';
 
 const code = `
 import { useState } from 'react';
 import { Gantt, useGanttHistory, type GanttTask } from 'mantine-gantt';
-import { Button, Group, Stack, Text } from '@mantine/core';
+import { Stack, Text } from '@mantine/core';
 
 const initialTasks: GanttTask[] = [
   { id: 'release', label: 'Release', startDate: '2026-03-02', duration: 12, progress: 0 },
@@ -21,11 +21,6 @@ function Demo() {
 
   return (
     <Stack>
-      <Group gap="xs">
-        <Button size="xs" variant="default" disabled={!history.canUndo} onClick={history.undo}>Undo</Button>
-        <Button size="xs" variant="default" disabled={!history.canRedo} onClick={history.redo}>Redo</Button>
-        <Text size="sm" role="status">{message}</Text>
-      </Group>
       <Gantt
         {...history.ganttProps}
         withToolbar
@@ -48,6 +43,9 @@ function Demo() {
           return valid;
         }}
       />
+      <Text size="sm" role="status">
+        {message}
+      </Text>
     </Stack>
   );
 }
@@ -91,17 +89,6 @@ function Demo() {
 
   return (
     <Stack>
-      <Group gap="xs">
-        <Button size="xs" variant="default" disabled={!history.canUndo} onClick={history.undo}>
-          Undo
-        </Button>
-        <Button size="xs" variant="default" disabled={!history.canRedo} onClick={history.redo}>
-          Redo
-        </Button>
-        <Text size="sm" role="status">
-          {message}
-        </Text>
-      </Group>
       <Gantt
         {...history.ganttProps}
         withToolbar
@@ -124,6 +111,9 @@ function Demo() {
           return valid;
         }}
       />
+      <Text size="sm" role="status">
+        {message}
+      </Text>
     </Stack>
   );
 }
